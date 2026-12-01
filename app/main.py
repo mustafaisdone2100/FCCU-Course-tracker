@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,6 +10,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 
 from app.database import init_db
 from app import persistence
+from app import digest
 from app.email_service import log_sender_warning_on_startup
 from app.tracker import tracker_manager
 from app.api import router as api_router
@@ -31,14 +33,18 @@ async def lifespan(app: FastAPI):
     init_db()
     persistence.start()
     log_sender_warning_on_startup()
+    digest_task = None
     if not os.environ.get("VERCEL"):
         logger.info("Starting background tracker...")
         tracker_manager.start()
+        digest_task = asyncio.create_task(digest.digest_loop())
     yield
     # Shutdown:
     if not os.environ.get("VERCEL"):
         logger.info("Stopping background tracker...")
         tracker_manager.stop()
+    if digest_task:
+        digest_task.cancel()
     persistence.stop()
 
 app = FastAPI(
