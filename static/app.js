@@ -757,6 +757,52 @@ async function triggerTestSeatFill(uniqueness) {
   }
 }
 
+// Turn Empower's raw schedule ("start:02/02/2027 T R 12:30 - 13:45 | start:02/04/2027 R 11:00 - 12:50")
+// into readable meetings: [{ days: "Tue Thu", time: "12:30–13:45" }, { days: "Thu", time: "11:00–12:50" }]
+const SCHEDULE_DAY_NAMES = { M: "Mon", T: "Tue", W: "Wed", R: "Thu", F: "Fri", S: "Sat", U: "Sun" };
+
+function parseSchedule(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return [];
+  const seen = new Set();
+  const meetings = [];
+  for (const part of text.split("|")) {
+    const cleaned = part.replace(/start:\s*\S+/gi, "").replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    const m = cleaned.match(/^((?:[MTWRFSU]\s*)+)(?:\s*(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2}))?\s*$/);
+    const meeting = m
+      ? {
+          days: m[1].replace(/\s+/g, "").split("").map((d) => SCHEDULE_DAY_NAMES[d] || d).join(" "),
+          time: m[2] ? `${m[2]}–${m[3]}` : "Time TBA",
+        }
+      : { days: "", time: cleaned };
+    const key = `${meeting.days}|${meeting.time}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      meetings.push(meeting);
+    }
+  }
+  return meetings;
+}
+
+function scheduleText(raw, fallback = "TBA") {
+  const meetings = parseSchedule(raw);
+  if (!meetings.length) return fallback;
+  return meetings.map((mt) => (mt.days ? `${mt.days} ${mt.time}` : mt.time)).join(", ");
+}
+
+function scheduleHtml(raw, fallback = "TBA") {
+  const meetings = parseSchedule(raw);
+  if (!meetings.length) return `<span class="sched-line">${escapeHtml(fallback)}</span>`;
+  return meetings
+    .map(
+      (mt) => `<span class="sched-line">${
+        mt.days ? `<span class="sched-days">${escapeHtml(mt.days)}</span> ` : ""
+      }<span class="sched-time mono-num">${escapeHtml(mt.time)}</span></span>`
+    )
+    .join("");
+}
+
 function formatCopyCourseDetails(c) {
   const code = (c.course_code || "").trim();
   const sec = (c.section || "").trim();
@@ -858,7 +904,7 @@ function renderTopRadarFeed() {
             <div class="radar-item-meta">
               <span>Instructor: ${escapeHtml(c.instructor || "TBA")}</span>
               <span>Room: ${escapeHtml(c.classroom || "TBA")}</span>
-              <span>Schedule: ${escapeHtml(c.schedule_raw || "TBA")}</span>
+              <span class="radar-sched">${scheduleHtml(c.schedule_raw || c.time_range)}</span>
             </div>
             <div class="radar-item-actions">
               <button
@@ -949,7 +995,7 @@ function renderTopRadarFeed() {
             <div class="radar-item-meta">
               <span>Instructor: ${escapeHtml(c.instructor || "TBA")}</span>
               <span>Room: ${escapeHtml(c.classroom || "TBA")}</span>
-              <span>Schedule: ${escapeHtml(c.schedule_raw || "TBA")}</span>
+              <span class="radar-sched">${scheduleHtml(c.schedule_raw || c.time_range)}</span>
             </div>
             <div class="radar-item-actions">
               <div class="radar-btn-row">
@@ -1418,7 +1464,7 @@ function renderCourseCard(c) {
             <span class="meta-label">Days:</span>
             <div class="days-chips">${daysHtml}</div>
           </div>
-          <span class="meta-time mono-num">${escapeHtml(c.time_range || "Schedule TBA")}</span>
+          <span class="meta-time">${scheduleHtml(c.schedule_raw || c.time_range, "Schedule TBA")}</span>
         </div>
       </div>
 
@@ -1444,7 +1490,7 @@ function renderCourseTable(courses) {
   return `
     <div class="table-shell forged-plate">
       <div class="table-wrap">
-        <table class="courses-table">
+        <table class="courses-table courses-table-live">
           <thead>
             <tr>
               <th>Watch</th>
@@ -1470,7 +1516,7 @@ function renderCourseTable(courses) {
 
                 return `
                   <tr class="${c.is_watched ? "is-watched" : ""}">
-                    <td>
+                    <td class="td-watch">
                       <button
                         type="button"
                         class="btn-star ${c.is_watched ? "starred" : ""}"
@@ -1482,18 +1528,18 @@ function renderCourseTable(courses) {
                         ${c.is_watched ? "★" : "☆"}
                       </button>
                     </td>
-                    <td class="table-code">${escapeHtml(c.course_code)}</td>
-                    <td>
+                    <td class="table-code td-code">${escapeHtml(c.course_code)}</td>
+                    <td class="td-sec">
                       <span class="section-badge">${escapeHtml(c.section)}</span>
                       ${c.is_new ? `<span class="badge-new-pill">NEW</span>` : ""}
                     </td>
-                    <td>${escapeHtml(c.title)}</td>
-                    <td>${escapeHtml(c.instructor || "TBA")}</td>
-                    <td class="table-schedule mono-num">${escapeHtml(c.schedule_raw || "TBA")}</td>
-                    <td>${escapeHtml(c.classroom || "TBA")}</td>
-                    <td class="table-seats mono-num"><strong>${c.available}</strong> / ${c.capacity}</td>
-                    <td><span class="status-pill ${pillClass}">${pillText}</span></td>
-                    <td>
+                    <td class="td-title">${escapeHtml(c.title)}</td>
+                    <td class="td-instr" data-label="Instructor">${escapeHtml(c.instructor || "TBA")}</td>
+                    <td class="table-schedule td-sched" data-label="Schedule">${scheduleHtml(c.schedule_raw || c.time_range)}</td>
+                    <td class="td-room" data-label="Room">${escapeHtml(c.classroom || "TBA")}</td>
+                    <td class="table-seats mono-num td-seats"><strong>${c.available}</strong> / ${c.capacity}<span class="td-seats-word"> seats</span></td>
+                    <td class="td-status"><span class="status-pill ${pillClass}">${pillText}</span></td>
+                    <td class="td-alert">
                       <button
                         type="button"
                         class="btn-notify-sm"
@@ -1552,7 +1598,7 @@ function renderRemovedCourseCard(c) {
         </div>
         <div class="meta-row">
           <span class="meta-label">Previous Schedule:</span>
-          <span class="mono-num">${escapeHtml(c.schedule_raw || "Schedule TBA")}</span>
+          <span>${scheduleHtml(c.schedule_raw, "Schedule TBA")}</span>
         </div>
       </div>
     </article>
@@ -1563,7 +1609,7 @@ function renderRemovedCourseTable(courses) {
   return `
     <div class="table-shell forged-plate">
       <div class="table-wrap">
-        <table class="courses-table">
+        <table class="courses-table courses-table-removed">
           <thead>
             <tr>
               <th>Status</th>
@@ -1584,14 +1630,14 @@ function renderRemovedCourseTable(courses) {
                   : "Recently";
                 return `
                   <tr class="is-removed-row">
-                    <td><span class="badge-cancelled-pill">CANCELLED</span></td>
-                    <td class="table-code-removed">${escapeHtml(c.course_code)}</td>
-                    <td><span class="section-badge section-badge-removed">Sec ${escapeHtml(c.section)}</span></td>
-                    <td class="table-title-removed">${escapeHtml(c.title)}</td>
-                    <td>${escapeHtml(c.instructor || "TBA")}</td>
-                    <td class="table-schedule mono-num">${escapeHtml(c.schedule_raw || "TBA")}</td>
-                    <td>${escapeHtml(c.classroom || "TBA")}</td>
-                    <td class="table-schedule mono-num">${escapeHtml(removedDate)}</td>
+                    <td class="td-status"><span class="badge-cancelled-pill">CANCELLED</span></td>
+                    <td class="table-code-removed td-code">${escapeHtml(c.course_code)}</td>
+                    <td class="td-sec"><span class="section-badge section-badge-removed">Sec ${escapeHtml(c.section)}</span></td>
+                    <td class="table-title-removed td-title">${escapeHtml(c.title)}</td>
+                    <td class="td-instr" data-label="Former instructor">${escapeHtml(c.instructor || "TBA")}</td>
+                    <td class="table-schedule td-sched" data-label="Previous schedule">${scheduleHtml(c.schedule_raw)}</td>
+                    <td class="td-room" data-label="Room">${escapeHtml(c.classroom || "TBA")}</td>
+                    <td class="table-schedule mono-num td-removed" data-label="Removed">${escapeHtml(removedDate)}</td>
                   </tr>
                 `;
               })

@@ -850,6 +850,7 @@ body {
 }
 
 .radar-list-scroll {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
@@ -968,6 +969,8 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
+  flex: 1;
   gap: 0.35rem;
   background: rgba(11, 15, 13, 0.65);
   border: 1px dashed var(--border-iron-bright);
@@ -1372,8 +1375,33 @@ table.courses-table tbody tr.is-removed-row {
 }
 
 .table-schedule {
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   color: var(--text-secondary);
+}
+
+/* Readable schedule lines ("Tue Thu 12:30–13:45"), one per meeting */
+.sched-line {
+  display: block;
+  white-space: nowrap;
+  line-height: 1.45;
+}
+
+.sched-days {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.sched-time {
+  color: inherit;
+}
+
+.radar-sched {
+  display: inline-flex;
+  flex-direction: column;
+}
+
+.td-title {
+  min-width: 11rem;
 }
 
 .table-seats {
@@ -1656,6 +1684,11 @@ progress.seat-progress.fill-full::-moz-progress-bar {
 .meta-time {
   font-size: 0.74rem;
   color: #8ee6b0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.1rem;
+  text-align: right;
 }
 
 .days-chips {
@@ -2454,6 +2487,150 @@ progress.seat-progress.fill-full::-moz-progress-bar {
     justify-content: center;
     text-align: center;
   }
+
+  /* Header: one tidy row of controls */
+  .logo-text p {
+    display: none;
+  }
+
+  .header-actions {
+    flex-wrap: nowrap;
+  }
+
+  .header-actions .btn {
+    padding-left: 0.6rem;
+    padding-right: 0.6rem;
+  }
+
+  #live-indicator-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .status-pill-live {
+    padding: 0.5rem 0.55rem;
+  }
+
+  /* Filter chips: each row scrolls sideways instead of wrapping into a tall block */
+  .targeting-rows .filter-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 0.15rem;
+    mask-image: linear-gradient(90deg, #000 88%, transparent);
+  }
+
+  .targeting-rows .filter-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .targeting-rows .filter-chips > * {
+    flex: 0 0 auto;
+  }
+
+  /* Table view: each section becomes a compact card so seats, status and
+     Subscribe are visible without sideways scrolling */
+  table.courses-table {
+    min-width: 0;
+  }
+
+  table.courses-table thead {
+    display: none;
+  }
+
+  table.courses-table,
+  table.courses-table tbody {
+    display: block;
+  }
+
+  table.courses-table tbody tr {
+    display: grid;
+    grid-template-columns: auto auto 1fr auto;
+    grid-template-areas:
+      "code sec status watch"
+      "title title title title"
+      "instr instr instr instr"
+      "sched sched sched sched"
+      "room room room room"
+      "seats seats alert alert";
+    align-items: center;
+    gap: 0.3rem 0.5rem;
+    padding: 0.85rem 0.9rem;
+    border-bottom: 1px solid var(--border-iron);
+  }
+
+  table.courses-table td {
+    display: block;
+    padding: 0;
+    border-bottom: 0;
+    background: transparent !important;
+  }
+
+  table.courses-table tbody tr.is-watched {
+    background: rgba(245, 200, 66, 0.06);
+  }
+
+  table.courses-table td[data-label] {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    display: flex;
+    gap: 0.4rem;
+  }
+
+  table.courses-table td[data-label]::before {
+    content: attr(data-label);
+    flex: 0 0 5.6rem;
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+    opacity: 0.75;
+    padding-top: 0.1rem;
+  }
+
+  .td-code { grid-area: code; font-size: 1rem; }
+  .td-sec { grid-area: sec; }
+  .td-title { grid-area: title; min-width: 0; font-weight: 600; color: var(--text-heading); }
+  .td-instr { grid-area: instr; }
+  .td-sched { grid-area: sched; }
+  .td-room { grid-area: room; }
+  .td-removed { grid-area: seats; }
+  .td-status { grid-area: status; justify-self: end; }
+  .td-watch { grid-area: watch; justify-self: end; }
+  .td-seats { grid-area: seats; padding-top: 0.25rem !important; }
+  .td-alert { grid-area: alert; justify-self: end; padding-top: 0.25rem !important; }
+
+  .courses-table-removed .td-status {
+    grid-column: 3 / 5;
+  }
+
+  table.courses-table .td-seats-word {
+    display: inline;
+  }
+
+  /* Schedule: label on the left, one line per meeting stacked on the right */
+  table.courses-table td.td-sched {
+    display: grid;
+    grid-template-columns: 5.6rem 1fr;
+    column-gap: 0.4rem;
+  }
+
+  table.courses-table td.td-sched .sched-line {
+    grid-column: 2;
+  }
+
+  .sched-line {
+    white-space: normal;
+  }
+}
+
+.td-seats-word {
+  display: none;
 }
 
 /* Honor Reduced Motion Preference */
