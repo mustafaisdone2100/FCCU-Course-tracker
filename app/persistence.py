@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -41,6 +42,50 @@ _last_uploaded_hash: Optional[str] = None
 _last_error: Optional[str] = None
 _last_saved_at: Optional[str] = None
 _snapshot_bytes: int = 0
+_problem: Optional[str] = None  # plain-language, password-free description shown in /api/status
+
+
+def _redact(text: str) -> str:
+    """Remove passwords from error text before it is logged."""
+    out = str(text)
+    try:
+        from urllib.parse import urlsplit
+        pw = urlsplit(DATABASE_URL).password
+        if pw:
+            out = out.replace(pw, "***")
+    except Exception:
+        pass
+    out = re.sub(r"npg_[A-Za-z0-9]+", "npg_***", out)  # Neon passwords
+    out = re.sub(r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+@", r"\1***@", out)
+    out = re.sub(r"(password\s*=\s*)\S+", r"\1***", out, flags=re.I)
+    return out
+
+
+def _format_problem() -> Optional[str]:
+    """Explain an obviously malformed DATABASE_URL without connecting."""
+    if not DATABASE_URL.lower().startswith(("postgresql://", "postgres://")):
+        return ("DATABASE_URL is not in the right format: it must start with postgresql:// "
+                "(copy the whole connection string from Neon's Connect button).")
+    if "@" not in DATABASE_URL:
+        return "DATABASE_URL is missing the user:password@host part. Copy the whole string from Neon again."
+    return None
+
+
+def _classify(error: Exception) -> str:
+    msg = str(error).lower()
+    if isinstance(error, ImportError) or "psycopg" in msg and "module" in msg:
+        return "The database library is not installed. On Render: Manual Deploy > Clear build cache & deploy."
+    if "password authentication failed" in msg:
+        return "Neon rejected the username or password. Copy the connection string from Neon again (after a password reset, the old one stops working)."
+    if "could not translate host name" in msg or "name or service not known" in msg:
+        return "The database address in DATABASE_URL could not be found. Copy the string from Neon again; part of it may be missing."
+    if "invalid connection option" in msg or "invalid dsn" in msg or "missing \"=\"" in msg:
+        return "DATABASE_URL is not in the right format. It must start with postgresql:// and contain no spaces."
+    if "does not exist" in msg:
+        return "The database or user named in DATABASE_URL does not exist in Neon. Copy the string from Neon again."
+    if "timeout" in msg or "timed out" in msg or "connection refused" in msg:
+        return "Could not reach Neon (timed out). It will keep retrying every minute."
+    return "Could not connect to the database. See the Render logs for details (passwords are hidden)."
 
 
 def is_enabled() -> bool:
@@ -69,7 +114,7 @@ def _ensure_table(conn) -> None:
 
 def restore_from_remote(attempts: int = 3) -> None:
     """Download the latest snapshot into DB_PATH. Call before init_db()."""
-    global _upload_allowed, _last_uploaded_hash, _last_error
+    global _upload_allowed, _last_uploaded_hash, _last_error, _problem
 
     if not is_enabled():
         if os.environ.get("RENDER"):
@@ -77,6 +122,12 @@ def restore_from_remote(attempts: int = 3) -> None:
                 "DATABASE_URL is not set: subscriptions are stored on Render's temporary disk "
                 "and will be LOST on the next deploy or restart."
             )
+        return
+
+    _problem = _format_problem()
+    if _problem:
+        _last_error = _problem
+        logger.error(f"Backup to Postgres is OFF: {_problem}")
         return
 
     for attempt in range(1, attempts + 1):
@@ -104,10 +155,12 @@ def restore_from_remote(attempts: int = 3) -> None:
 
             _upload_allowed = True
             _last_error = None
+            _problem = None
             return
         except Exception as e:
-            _last_error = f"Restore failed: {e}"
-            logger.error(f"Snapshot restore attempt {attempt}/{attempts} failed: {e}")
+            _problem = _classify(e)
+            _last_error = f"Restore failed: {_redact(e)}"
+            logger.error(f"Snapshot restore attempt {attempt}/{attempts} failed: {_redact(e)}")
             if attempt < attempts:
                 _stop.wait(3 * attempt)
 
@@ -136,7 +189,7 @@ def _dump_sqlite() -> bytes:
 
 def save_now() -> bool:
     """Upload a snapshot if the database changed since the last upload. Returns True on upload."""
-    global _last_uploaded_hash, _last_error, _last_saved_at, _snapshot_bytes
+    global _last_uploaded_hash, _last_error, _last_saved_at, _snapshot_bytes, _problem
 
     if not is_enabled() or not _upload_allowed:
         return False
@@ -165,13 +218,15 @@ def save_now() -> bool:
                 ).fetchone()
             _last_uploaded_hash = digest
             _last_error = None
+            _problem = None
             _last_saved_at = row[0].isoformat() if row and row[0] else None
             _snapshot_bytes = len(compressed)
             logger.info(f"Saved database snapshot to Postgres ({len(compressed):,} bytes gzipped).")
             return True
         except Exception as e:
-            _last_error = f"Save failed: {e}"
-            logger.error(f"Failed to save database snapshot: {e}")
+            _last_error = f"Save failed: {_redact(e)}"
+            _problem = _classify(e)
+            logger.error(f"Failed to save database snapshot: {_redact(e)}")
             return False
 
 
@@ -181,12 +236,45 @@ def request_save() -> None:
         _wake.set()
 
 
+def _try_late_connect() -> None:
+    """
+    The boot-time restore failed (e.g. Neon was asleep or timed out). Retry the connection; if
+    Postgres turns out to hold no snapshot yet, there is nothing to overwrite, so backups start.
+    If a snapshot does exist, keep uploads off: only a restart can safely restore it.
+    """
+    global _upload_allowed, _problem, _last_error
+    if _format_problem():
+        return
+    try:
+        with _connect() as conn:
+            _ensure_table(conn)
+            row = conn.execute(
+                "SELECT 1 FROM fccu_tracker_snapshot WHERE id = %s", (_SNAPSHOT_ROW_ID,)
+            ).fetchone()
+        if row is None:
+            _upload_allowed = True
+            _problem = None
+            _last_error = None
+            logger.info("Connected to Postgres; no saved snapshot yet, so backups are now ON.")
+        else:
+            _problem = ("Connected now, but a saved backup exists that could not be loaded at startup. "
+                        "Restart the service (Render: Manual Deploy) to load it.")
+            logger.error(_problem)
+    except Exception as e:
+        _problem = _classify(e)
+        _last_error = f"Retry failed: {_redact(e)}"
+        logger.error(f"Postgres still unreachable: {_redact(e)}")
+
+
 def _worker_loop() -> None:
     while not _stop.is_set():
-        _wake.wait(timeout=SNAPSHOT_INTERVAL_SECONDS)
+        timeout = SNAPSHOT_INTERVAL_SECONDS if _upload_allowed else 60
+        _wake.wait(timeout=timeout)
         if _stop.is_set():
             break
         _wake.clear()
+        if not _upload_allowed:
+            _try_late_connect()
         save_now()
 
 
@@ -220,6 +308,7 @@ def status() -> dict:
         "last_saved_at": _last_saved_at,
         "snapshot_bytes_gzipped": _snapshot_bytes,
         # Full error text stays in the server logs (it can include the database host).
-        "healthy": _last_error is None,
+        "healthy": _last_error is None and (_upload_allowed or not is_enabled()),
+        "problem": _problem,
         "interval_seconds": SNAPSHOT_INTERVAL_SECONDS,
     }

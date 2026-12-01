@@ -26,7 +26,15 @@ SUPPORTED_TERMS = [
 
 # Durable storage: Postgres URL used to back up the SQLite database (see app/persistence.py).
 # Render's free disk is wiped on every deploy/restart, so without this subscriptions are lost.
-DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip().strip("'\"")
+def _clean_database_url(raw: str) -> str:
+    """Undo common copy-paste mistakes: surrounding quotes/spaces and a leading `psql` command."""
+    value = (raw or "").strip().strip("'\"").strip()
+    if value.lower().startswith("psql "):
+        value = value[5:].strip().strip("'\"").strip()
+    return value
+
+
+DATABASE_URL = _clean_database_url(os.environ.get("DATABASE_URL") or "")
 SNAPSHOT_INTERVAL_SECONDS = max(30, int(os.environ.get("SNAPSHOT_INTERVAL_SECONDS", "120") or 120))
 
 # Email alert throttle: a subscriber gets at most one email per section per alert type
