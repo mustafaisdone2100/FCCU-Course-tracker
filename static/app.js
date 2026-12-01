@@ -485,7 +485,7 @@ function handleSyncCompleted(syncData) {
     state.stats = syncData.stats;
     renderStats();
   }
-  if (syncData.changes_count > 0) {
+  if (syncData.changes_count > 0 || syncData.alerts_count > 0) {
     loadCourses(false);
     loadRemovedSections();
   }
