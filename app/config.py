@@ -24,6 +24,15 @@ SUPPORTED_TERMS = [
     {"id": "2026FA", "name": "Fall 2026 (Test Mode)", "is_primary": False},
 ]
 
+# Durable storage: Postgres URL used to back up the SQLite database (see app/persistence.py).
+# Render's free disk is wiped on every deploy/restart, so without this subscriptions are lost.
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip().strip("'\"")
+SNAPSHOT_INTERVAL_SECONDS = max(30, int(os.environ.get("SNAPSHOT_INTERVAL_SECONDS", "120") or 120))
+
+# Email alert throttle: a subscriber gets at most one email per section per alert type
+# within this many minutes (stops repeat emails when a seat opens, fills and reopens).
+ALERT_COOLDOWN_MINUTES = max(0, int(os.environ.get("ALERT_COOLDOWN_MINUTES", "30") or 30))
+
 # Registration & Add/Drop Deadlines (PKT UTC+05:00) for Doomsday Clock
 _DEFAULT_DEADLINES = [
     {

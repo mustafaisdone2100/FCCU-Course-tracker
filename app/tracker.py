@@ -172,16 +172,26 @@ class CourseTrackerManager:
             alert_data = await asyncio.to_thread(db_simulate_seat_opened, uniqueness, target_term, seats)
 
         if alert_data:
+            alert_data["is_simulation"] = True
             await self.broadcast("seat_alert", alert_data)
             asyncio.create_task(send_external_notification(alert_data))
-            asyncio.create_task(dispatch_email_alerts_for_event(alert_data))
+            # Simulated seat drops / sections are fake: never email real students about them.
+            # Use "Send Test Email" to check email delivery instead.
         return alert_data
 
 
 async def dispatch_email_alerts_for_event(alert: Dict[str, Any]):
     """Finds matching email subscribers and sends alert emails."""
+    if alert.get("is_simulation"):
+        logger.info("Skipping student emails for simulated alert.")
+        return
     try:
-        from app.database import get_subscriptions_for_alert, record_subscription_notified
+        from app.config import ALERT_COOLDOWN_MINUTES
+        from app.database import (
+            get_subscriptions_for_alert,
+            record_subscription_notified,
+            was_recently_emailed,
+        )
         from app.email_service import dispatch_email_alert
 
         alert_type = alert.get("alert_type", "SEAT_OPENED")
@@ -197,10 +207,33 @@ async def dispatch_email_alerts_for_event(alert: Dict[str, Any]):
         if not subs:
             return
 
-        logger.info(f"Dispatching email alerts to {len(subs)} subscriber(s) for {course_code} {section} ({alert_type})")
-        notified_ids = []
+        # One email per address per alert, even if the student has overlapping
+        # subscriptions (e.g. "Sec A" and "All sections" of the same course).
+        subs_by_email: Dict[str, list] = {}
         for sub in subs:
-            to_email = sub["email"]
+            subs_by_email.setdefault(sub["email"].strip().lower(), []).append(sub)
+
+        logger.info(
+            f"Dispatching email alerts to {len(subs_by_email)} address(es) for {course_code} {section} ({alert_type})"
+        )
+        notified_ids = []
+        for to_email, email_subs in subs_by_email.items():
+            # Prefer the exact-section subscription so its unsubscribe link is the most specific.
+            email_subs.sort(key=lambda s: 0 if s.get("uniqueness") == uniqueness else 1)
+            sub = email_subs[0]
+
+            # Cooldown: seats often open, fill and reopen within minutes. Only email
+            # the same address about the same section once per ALERT_COOLDOWN_MINUTES.
+            recently = await asyncio.to_thread(
+                was_recently_emailed, to_email, uniqueness, alert_type, ALERT_COOLDOWN_MINUTES
+            )
+            if recently:
+                logger.info(
+                    f"Cooldown: skipping {course_code} {section} ({alert_type}) email to a subscriber "
+                    f"already alerted in the last {ALERT_COOLDOWN_MINUTES} min."
+                )
+                continue
+
             success, _ = await dispatch_email_alert(
                 to_email=to_email,
                 alert_type=alert_type,
@@ -215,9 +248,10 @@ async def dispatch_email_alerts_for_event(alert: Dict[str, Any]):
                 schedule=alert.get("schedule", "Schedule TBA"),
                 detected_at=alert.get("created_at"),
                 sub_id=sub["id"],
+                uniqueness=uniqueness,
             )
             if success:
-                notified_ids.append(sub["id"])
+                notified_ids.extend(s["id"] for s in email_subs)
 
         if notified_ids:
             await asyncio.to_thread(record_subscription_notified, notified_ids)

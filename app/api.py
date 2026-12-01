@@ -28,10 +28,13 @@ from app.database import (
     get_removed_sections,
     get_app_setting,
     set_app_setting,
+    get_email_log,
 )
+from app import persistence
 from app.email_service import (
     is_email_configured,
     get_email_provider,
+    get_sender_status,
     send_welcome_email,
     dispatch_email_alert,
     verify_unsubscribe_token,
@@ -100,6 +103,7 @@ def get_tracker_status():
         "last_sync_time": tracker_manager.last_sync_time,
         "last_sync_error": err,
         "active_listeners": len(tracker_manager._listeners),
+        "persistence": persistence.status(),
     }
 
 @router.get("/courses")
@@ -295,16 +299,22 @@ def email_status():
     provider = get_email_provider()
     configured = is_email_configured()
     is_blocked = (IS_RENDER and provider == "gmail_smtp")
+    sender = get_sender_status()
     return {
         "configured": configured,
         "provider": provider,
         "is_render": IS_RENDER,
         "is_smtp_blocked": is_blocked,
-        "hint": (
-            "Render Free Tier blocks Gmail SMTP ports (465/587). Please add RESEND_API_KEY in Render Environment Variables."
-            if is_blocked else ""
-        )
+        "from_email": sender["from_email"],
+        "uses_test_sender": sender["uses_test_sender"],
+        "can_reach_students": sender["can_reach_students"],
+        "hint": sender["hint"],
     }
+
+@router.get("/email/log")
+def email_log(limit: int = Query(30, ge=1, le=200)):
+    """Recent email send attempts (alerts, welcome and test emails) with delivery result."""
+    return {"log": get_email_log(limit)}
 
 @router.post("/email/test")
 async def send_direct_test_email(payload: Dict[str, str]):
@@ -328,7 +338,8 @@ async def send_direct_test_email(payload: Dict[str, str]):
         capacity=35,
         instructor="Dr. Test Professor",
         room="S-214",
-        schedule="M W F 11:00 - 11:50"
+        schedule="M W F 11:00 - 11:50",
+        kind="test",
     )
 
     configured = is_email_configured()

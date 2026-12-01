@@ -2,9 +2,10 @@ import sqlite3
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, Tuple
 from app.config import DB_PATH, BASE_DIR
+from app import persistence
 
 logger = logging.getLogger("fccu.database")
 
@@ -147,6 +148,25 @@ def init_db():
             "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('send_welcome_email', 'true')"
         )
 
+        # Email delivery log: every alert / welcome / test email and whether the provider accepted it.
+        # Also used for the per-section alert cooldown.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS email_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                to_email TEXT NOT NULL,
+                subscription_id INTEGER,
+                uniqueness TEXT,
+                course_code TEXT,
+                section TEXT,
+                alert_type TEXT,
+                success INTEGER NOT NULL DEFAULT 0,
+                provider TEXT,
+                detail TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+
         # Indices for speedy queries
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_term ON courses(term)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_dept ON courses(dept)")
@@ -160,6 +180,8 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_subs_uniqueness ON email_subscriptions(uniqueness)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_removed_term ON removed_sections(term)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_removed_at ON removed_sections(removed_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_log_created ON email_log(created_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_log_cooldown ON email_log(to_email, uniqueness, alert_type, created_at)")
 
 
         
@@ -739,6 +761,7 @@ def toggle_watchlist(uniqueness: str, term: str) -> bool:
         if existing:
             cursor.execute("DELETE FROM watchlist WHERE uniqueness = ?", (uniqueness,))
             conn.commit()
+            persistence.request_save()
             return False
         else:
             # Get course info
@@ -750,6 +773,7 @@ def toggle_watchlist(uniqueness: str, term: str) -> bool:
                     VALUES (?, ?, ?, ?, ?)
                 """, (uniqueness, c["course_code"], c["section"], c["title"], term))
                 conn.commit()
+                persistence.request_save()
             return True
 
 def simulate_seat_opened(uniqueness: Optional[str] = None, term: str = "2027SP", seats: int = 1) -> Optional[Dict[str, Any]]:
@@ -1001,6 +1025,7 @@ def add_email_subscription(
             sub_id = cursor.lastrowid
 
         conn.commit()
+        persistence.request_save()
         return {
             "id": sub_id,
             "email": email_clean,
@@ -1065,7 +1090,10 @@ def remove_email_subscription(subscription_id: int, email: Optional[str] = None)
         else:
             cursor.execute("UPDATE email_subscriptions SET is_active = 0 WHERE id = ?", (subscription_id,))
         conn.commit()
-        return cursor.rowcount > 0
+        changed = cursor.rowcount > 0
+    if changed:
+        persistence.request_save()
+    return changed
 
 def record_subscription_notified(subscription_ids: List[int]):
     """Update last_notified_at timestamp for subscribers who received an email."""
@@ -1134,5 +1162,71 @@ def set_app_setting(key: str, value: str):
             (key, str(value)),
         )
         conn.commit()
+    persistence.request_save()
 
 
+def log_email_send(
+    kind: str,
+    to_email: str,
+    success: bool,
+    provider: str = "",
+    detail: str = "",
+    subscription_id: Optional[int] = None,
+    uniqueness: Optional[str] = None,
+    course_code: Optional[str] = None,
+    section: Optional[str] = None,
+    alert_type: Optional[str] = None,
+):
+    """Record one email send attempt (kind: alert / welcome / test)."""
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO email_log (
+                    kind, to_email, subscription_id, uniqueness, course_code, section,
+                    alert_type, success, provider, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    kind, (to_email or "").strip().lower(), subscription_id, uniqueness,
+                    course_code, section, alert_type, 1 if success else 0, provider,
+                    (detail or "")[:500], datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to write email log: {e}")
+
+
+def was_recently_emailed(to_email: str, uniqueness: str, alert_type: str, minutes: int) -> bool:
+    """True if this address already got a successful alert for this section + alert type recently."""
+    if minutes <= 0 or not uniqueness:
+        return False
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM email_log
+            WHERE kind = 'alert' AND success = 1
+              AND to_email = ? AND uniqueness = ? AND alert_type = ?
+              AND created_at >= ?
+            LIMIT 1
+            """,
+            ((to_email or "").strip().lower(), uniqueness, alert_type, cutoff),
+        ).fetchone()
+        return row is not None
+
+
+def get_email_log(limit: int = 50) -> List[Dict[str, Any]]:
+    """Most recent email send attempts, newest first."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM email_log ORDER BY created_at DESC, id DESC LIMIT ?",
+            (max(1, min(int(limit), 500)),),
+        ).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            d["success"] = bool(d["success"])
+            result.append(d)
+        return result

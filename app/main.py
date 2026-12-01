@@ -8,6 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
 from app.database import init_db
+from app import persistence
+from app.email_service import log_sender_warning_on_startup
 from app.tracker import tracker_manager
 from app.api import router as api_router
 from app.config import BASE_DIR, SERVER_HOST, SERVER_PORT
@@ -23,8 +25,12 @@ logger = logging.getLogger("fccu.main")
 async def lifespan(app: FastAPI):
     import os
     # Startup:
+    # Pull the saved database from Postgres first (Render's disk is empty after every deploy).
+    persistence.restore_from_remote()
     logger.info("Initializing database...")
     init_db()
+    persistence.start()
+    log_sender_warning_on_startup()
     if not os.environ.get("VERCEL"):
         logger.info("Starting background tracker...")
         tracker_manager.start()
@@ -33,6 +39,7 @@ async def lifespan(app: FastAPI):
     if not os.environ.get("VERCEL"):
         logger.info("Stopping background tracker...")
         tracker_manager.stop()
+    persistence.stop()
 
 app = FastAPI(
     title="FCCU Course & Seat Tracker",
