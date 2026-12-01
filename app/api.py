@@ -29,6 +29,7 @@ from app.database import (
     get_app_setting,
     set_app_setting,
     get_email_log,
+    get_instructor_changes,
 )
 from app import persistence
 from app.email_service import (
@@ -247,6 +248,16 @@ def download_removed_sections_csv(
             "Cache-Control": "no-cache"
         }
     )
+
+@router.get("/instructor-changes")
+def list_instructor_changes(
+    term: str = Query(DEFAULT_TERM),
+    days: int = Query(14, ge=1, le=120),
+    limit: int = Query(200, ge=1, le=500),
+):
+    """Sections whose instructor changed, became TBD, or was assigned (newest first)."""
+    changes = get_instructor_changes(term, days=days, limit=limit)
+    return {"term": term, "days": days, "count": len(changes), "changes": changes}
 
 @router.post("/refresh")
 async def trigger_refresh(term: str = Query(DEFAULT_TERM)):

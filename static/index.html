@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=doom6" />
+  <link rel="stylesheet" href="/static/styles.css?v=doom7" />
   <link rel="icon" type="image/png" href="/static/fccu-logo.png" />
 </head>
 <body>
@@ -201,6 +201,31 @@
         </section>
 
       </div>
+
+      <!-- INSTRUCTOR CHANGES: teacher changed, became TBD, or assigned -->
+      <section class="radar-panel forged-plate radar-teacher" id="instructor-changes-panel" aria-labelledby="radar-teacher-heading">
+        <div class="radar-panel-header">
+          <div class="radar-title-block">
+            <h2 id="radar-teacher-heading" class="radar-heading">
+              INSTRUCTOR CHANGES
+              <span id="instructor-changes-badge" class="radar-count-badge radar-count-teacher mono-num">0</span>
+            </h2>
+            <p class="radar-subtitle">A section's teacher changed or became TBD on Empower &bull; last 14 days</p>
+          </div>
+          <button type="button" id="radar-view-teacher-btn" class="btn btn-iron btn-sm" title="Show these sections in the catalog">
+            View in Catalog &rarr;
+          </button>
+        </div>
+
+        <div class="filter-chips instructor-filter-chips" role="group" aria-label="Filter instructor changes">
+          <button type="button" class="chip active" data-instr-kind="all">All (<span id="instr-count-all" class="mono-num">0</span>)</button>
+          <button type="button" class="chip chip-amber" data-instr-kind="BECAME_TBD">Now TBD (<span id="instr-count-tbd" class="mono-num">0</span>)</button>
+          <button type="button" class="chip chip-sky" data-instr-kind="CHANGED">Teacher changed (<span id="instr-count-changed" class="mono-num">0</span>)</button>
+          <button type="button" class="chip chip-emerald" data-instr-kind="ASSIGNED">TBD &rarr; assigned (<span id="instr-count-assigned" class="mono-num">0</span>)</button>
+        </div>
+
+        <div id="instructor-changes-list" class="instructor-changes-list"></div>
+      </section>
     </section>
 
     <!-- Stats Dashboard Row (6 compact plates on desktop, 2 per row on mobile) -->
@@ -292,6 +317,7 @@
             <button type="button" class="chip chip-amber" data-status="low">Low seats (&le; 3)</button>
             <button type="button" class="chip chip-red" data-status="full">Full (0 seats)</button>
             <button type="button" class="chip chip-toxic" data-status="new">New sections</button>
+            <button type="button" class="chip chip-sky" data-status="teacher">Teacher changed</button>
             <button type="button" class="chip chip-gold" data-status="watched">Watched</button>
             <button type="button" class="chip chip-ash" data-status="removed">Removed (<span id="chip-removed-count" class="mono-num">0</span>)</button>
           </div>
@@ -498,6 +524,6 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=doom6"></script>
+  <script src="/static/app.js?v=doom7"></script>
 </body>
 </html>
