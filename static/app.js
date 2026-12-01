@@ -757,6 +757,14 @@ async function triggerTestSeatFill(uniqueness) {
   }
 }
 
+function formatCopyCourseDetails(c) {
+  const code = (c.course_code || "").trim();
+  const sec = (c.section || "").trim();
+  const schedule = (c.schedule_raw || c.time_range || "TBA").trim();
+  const instructor = (c.instructor || "TBA").trim();
+  return `${code} Sec ${sec} | ${schedule} | ${instructor}`;
+}
+
 function copyCourseCode(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard
@@ -857,8 +865,8 @@ function renderTopRadarFeed() {
                 type="button"
                 class="btn btn-iron btn-xs"
                 data-action="copy-code"
-                data-copy="${escapeHtml(`${c.course_code} ${c.section}`)}"
-                title="Copy course code for Empower SIS"
+                data-copy="${escapeHtml(formatCopyCourseDetails(c))}"
+                title="Copy course code, section, timings, and instructor"
               >
                 📋 Copy Code
               </button>
@@ -949,8 +957,8 @@ function renderTopRadarFeed() {
                   type="button"
                   class="btn btn-iron btn-xs"
                   data-action="copy-code"
-                  data-copy="${escapeHtml(`${c.course_code} ${c.section}`)}"
-                  title="Copy course code for Empower SIS"
+                  data-copy="${escapeHtml(formatCopyCourseDetails(c))}"
+                  title="Copy course code, section, timings, and instructor"
                 >
                   📋 Copy Code
                 </button>
