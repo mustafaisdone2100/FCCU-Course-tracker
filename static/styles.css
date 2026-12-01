@@ -26,6 +26,7 @@
   --status-new: #7cff4f;
   --status-removed: #9aa5a0;
   --status-watched: #f5c842;
+  --status-teacher: #5cc8ff;
 
   /* Typography Stacks */
   --font-display: 'Cinzel', Georgia, 'Times New Roman', serif;
@@ -833,6 +834,12 @@ body {
   border: 1px solid rgba(124, 255, 79, 0.42);
 }
 
+.radar-count-teacher {
+  background: rgba(92, 200, 255, 0.14);
+  color: var(--status-teacher);
+  border: 1px solid rgba(92, 200, 255, 0.42);
+}
+
 .radar-count-breach {
   background: rgba(57, 255, 136, 0.16);
   color: var(--status-open);
@@ -1276,7 +1283,8 @@ body {
 .chip.chip-red::before,
 .chip.chip-toxic::before,
 .chip.chip-gold::before,
-.chip.chip-ash::before {
+.chip.chip-ash::before,
+.chip.chip-sky::before {
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -1289,6 +1297,7 @@ body {
 .chip.chip-toxic::before { background: var(--status-new); }
 .chip.chip-gold::before { background: var(--status-watched); }
 .chip.chip-ash::before { background: var(--status-removed); }
+.chip.chip-sky::before { background: var(--status-teacher); }
 
 /* Active Chip = Emerald Fill */
 .chip.active {
@@ -2278,6 +2287,145 @@ progress.seat-progress.fill-full::-moz-progress-bar {
 .email-log-empty {
   font-size: 0.76rem;
   color: var(--text-secondary);
+}
+
+/* Instructor Changes panel */
+.radar-panel.radar-teacher {
+  border-color: rgba(92, 200, 255, 0.3);
+  margin: 0 0 1.15rem;
+}
+
+.instructor-filter-chips {
+  margin: 0.15rem 0 0.75rem;
+}
+
+.instructor-changes-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 0.6rem;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 0.25rem;
+}
+
+.instructor-changes-list .radar-empty-state {
+  grid-column: 1 / -1;
+}
+
+.instr-change-item {
+  background: rgba(11, 15, 13, 0.7);
+  border: 1px solid var(--border-iron);
+  border-left: 3px solid var(--status-teacher);
+  border-radius: 8px;
+  padding: 0.7rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.instr-change-item.kind-tbd { border-left-color: var(--status-low); }
+.instr-change-item.kind-assigned { border-left-color: var(--status-open); }
+
+.instr-change-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.instr-change-top .badge-time-pill {
+  margin-left: auto;
+}
+
+.instr-kind-pill {
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(92, 200, 255, 0.45);
+  background: rgba(92, 200, 255, 0.14);
+  color: var(--status-teacher);
+}
+
+.instr-kind-pill.kind-tbd {
+  border-color: rgba(245, 165, 36, 0.5);
+  background: rgba(245, 165, 36, 0.14);
+  color: var(--status-low);
+}
+
+.instr-kind-pill.kind-assigned {
+  border-color: rgba(57, 255, 136, 0.45);
+  background: rgba(57, 255, 136, 0.12);
+  color: var(--status-open);
+}
+
+.instr-change-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instr-change-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.45rem;
+  font-size: 0.82rem;
+}
+
+.instr-old {
+  color: var(--text-secondary);
+  text-decoration: line-through;
+}
+
+.instr-arrow {
+  color: var(--text-secondary);
+}
+
+.instr-new {
+  color: var(--text-heading);
+  font-weight: 700;
+}
+
+.kind-tbd .instr-new { color: var(--status-low); }
+
+.instr-seats {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.instr-seats.is-removed {
+  color: var(--status-full-text);
+}
+
+.instr-change-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* "was X" note next to a recently changed instructor in the catalog */
+.instr-cell {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.4rem;
+}
+
+.instr-name.instr-changed { color: var(--status-teacher); font-weight: 600; }
+.instr-name.instr-now-tbd { color: var(--status-low); font-weight: 600; }
+.instr-name.instr-assigned { color: var(--status-open); font-weight: 600; }
+
+.instr-was {
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+  text-decoration: line-through;
+  text-decoration-color: rgba(154, 165, 160, 0.6);
 }
 
 /* Empty & Loading States */

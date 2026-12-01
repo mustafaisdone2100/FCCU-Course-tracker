@@ -48,7 +48,12 @@ const state = {
   knownNewIds: new Set(),
   knownBreachedIds: new Set(),
   seenAlertKeys: new Set(),
+  instructorChanges: [],
+  instructorKindFilter: "all",
 };
+
+// How long a teacher change stays highlighted in the catalog (matches the panel window)
+const INSTRUCTOR_CHANGE_DAYS = 14;
 
 let currentSubTarget = null;
 let audioCtx = null;
@@ -81,7 +86,7 @@ function loadPrefs() {
     if (typeof parsed.selectedDept === "string") {
       state.selectedDept = parsed.selectedDept;
     }
-    if (["all", "open", "low", "full", "new", "watched", "removed"].includes(parsed.selectedStatus)) {
+    if (["all", "open", "low", "full", "new", "teacher", "watched", "removed"].includes(parsed.selectedStatus)) {
       state.selectedStatus = parsed.selectedStatus;
     }
     if (["ALL", "100", "200", "300", "400", "095"].includes(parsed.selectedLevel)) {
@@ -427,6 +432,8 @@ function setupEventStream() {
         handleIncomingSeatAlert(payload.data);
       } else if (payload.type === "sync_completed") {
         handleSyncCompleted(payload.data);
+      } else if (payload.type === "instructor_changes") {
+        handleIncomingInstructorChanges(payload.data);
       } else if (payload.type === "sync_failed") {
         updateLiveLinkStatus(false, payload.data && payload.data.error);
       }
@@ -521,10 +528,145 @@ function handleSyncCompleted(syncData) {
     state.stats = syncData.stats;
     renderStats();
   }
-  if (syncData.changes_count > 0 || syncData.alerts_count > 0) {
+  if (syncData.changes_count > 0 || syncData.alerts_count > 0 || syncData.instructor_changes_count > 0) {
     loadCourses(false);
     loadRemovedSections();
   }
+  if (syncData.instructor_changes_count > 0) {
+    loadInstructorChanges();
+  }
+}
+
+function handleIncomingInstructorChanges(data) {
+  const changes = (data && data.changes) || [];
+  if (!changes.length) return;
+  const first = changes[0];
+  const label = changes.length === 1
+    ? `${first.course_code} Sec ${first.section}: ${first.old_instructor} → ${first.new_instructor}`
+    : `${changes.length} sections had instructor changes`;
+  showToast(`👤 ${label}`, "info");
+  loadInstructorChanges();
+}
+
+// ==========================================
+// Instructor Changes (teacher changed / became TBD / assigned)
+// ==========================================
+
+function hasRecentInstructorChange(c) {
+  if (!c || !c.instructor_changed_at) return false;
+  const changedMs = new Date(c.instructor_changed_at).getTime();
+  return Number.isFinite(changedMs) && Date.now() - changedMs <= INSTRUCTOR_CHANGE_DAYS * 86400000;
+}
+
+// Instructor name, plus a "was X" note when it changed recently
+function instructorHtml(c, fallback = "TBA") {
+  const name = escapeHtml(c.instructor || fallback);
+  if (!hasRecentInstructorChange(c)) return name;
+  const isTbd = String(c.instructor || "").trim().toUpperCase() === "TBD";
+  const wasTbd = String(c.prev_instructor || "TBD").trim().toUpperCase() === "TBD";
+  const cls = isTbd ? "instr-now-tbd" : (wasTbd ? "instr-assigned" : "instr-changed");
+  return `<span class="instr-name ${cls}">${name}</span>` +
+    `<span class="instr-was" title="Instructor changed on Empower">was ${escapeHtml(c.prev_instructor || "TBD")}</span>`;
+}
+
+function timeAgo(iso) {
+  const ms = Math.max(0, Date.now() - new Date(iso).getTime());
+  const mins = Math.floor(ms / 60000);
+  if (mins < 1) return "Just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+async function loadInstructorChanges() {
+  try {
+    const res = await fetch(
+      `/api/instructor-changes?term=${encodeURIComponent(state.activeTerm)}&days=${INSTRUCTOR_CHANGE_DAYS}`
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.instructorChanges = data.changes || [];
+    renderInstructorChanges();
+  } catch (e) {
+    console.error("Failed to load instructor changes:", e);
+  }
+}
+
+function renderInstructorChanges() {
+  const listEl = document.getElementById("instructor-changes-list");
+  if (!listEl) return;
+  const all = state.instructorChanges || [];
+  const counts = {
+    all: all.length,
+    tbd: all.filter((x) => x.change_kind === "BECAME_TBD").length,
+    changed: all.filter((x) => x.change_kind === "CHANGED").length,
+    assigned: all.filter((x) => x.change_kind === "ASSIGNED").length,
+  };
+  const setText = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  setText("instructor-changes-badge", counts.all);
+  setText("instr-count-all", counts.all);
+  setText("instr-count-tbd", counts.tbd);
+  setText("instr-count-changed", counts.changed);
+  setText("instr-count-assigned", counts.assigned);
+
+  document.querySelectorAll(".chip[data-instr-kind]").forEach((chip) => {
+    chip.classList.toggle("active", chip.dataset.instrKind === state.instructorKindFilter);
+  });
+
+  const shown = state.instructorKindFilter === "all"
+    ? all
+    : all.filter((x) => x.change_kind === state.instructorKindFilter);
+
+  if (!shown.length) {
+    listEl.innerHTML = `
+      <div class="radar-empty-state">
+        <div class="radar-empty-title">${all.length ? "Nothing in this filter" : "No Instructor Changes Yet"}</div>
+        <div class="radar-empty-desc">
+          When a section's teacher is changed or set to TBD on Empower, it shows up here for ${INSTRUCTOR_CHANGE_DAYS} days.
+        </div>
+      </div>`;
+    return;
+  }
+
+  const kindMeta = {
+    BECAME_TBD: { label: "NOW TBD", cls: "kind-tbd" },
+    CHANGED: { label: "CHANGED", cls: "kind-changed" },
+    ASSIGNED: { label: "ASSIGNED", cls: "kind-assigned" },
+  };
+
+  listEl.innerHTML = shown.map((x) => {
+    const meta = kindMeta[x.change_kind] || kindMeta.CHANGED;
+    const seats = x.section_removed
+      ? `<span class="instr-seats is-removed">Section removed</span>`
+      : (x.capacity != null
+        ? `<span class="instr-seats mono-num">${x.available} / ${x.capacity} seats</span>`
+        : "");
+    return `
+      <article class="instr-change-item ${meta.cls}">
+        <div class="instr-change-top">
+          <strong class="radar-course-code">${escapeHtml(x.course_code)}</strong>
+          <span class="section-badge">Sec ${escapeHtml(x.section)}</span>
+          <span class="instr-kind-pill ${meta.cls}">${meta.label}</span>
+          <span class="badge-time-pill" title="${escapeHtml(new Date(x.created_at).toLocaleString())}">${escapeHtml(timeAgo(x.created_at))}</span>
+        </div>
+        <div class="instr-change-title">${escapeHtml(x.title)}</div>
+        <div class="instr-change-names">
+          <span class="instr-old">${escapeHtml(x.old_instructor || "TBD")}</span>
+          <span class="instr-arrow" aria-label="changed to">→</span>
+          <span class="instr-new">${escapeHtml(x.new_instructor || "TBD")}</span>
+          ${seats}
+        </div>
+        <div class="instr-change-actions">
+          <button type="button" class="btn btn-iron btn-xs" data-action="filter-course" data-code="${escapeHtml(x.course_code)}">
+            View sections →
+          </button>
+        </div>
+      </article>`;
+  }).join("");
 }
 
 // ==========================================
@@ -642,6 +784,7 @@ async function loadAllData() {
     loadAlerts(),
     loadRemovedSections(),
     loadStatus(),
+    loadInstructorChanges(),
   ]);
   resetCountdown();
 }
@@ -663,7 +806,9 @@ async function refreshFromEmpower() {
         timeEl.textContent = new Date(data.last_sync).toLocaleTimeString();
       }
       showToast(`Synced with Empower (${data.courses_count} sections).`, "success");
-      await Promise.all([loadCourses(false), loadStats(), loadDepartments(), loadRemovedSections()]);
+      await Promise.all([
+        loadCourses(false), loadStats(), loadDepartments(), loadRemovedSections(), loadInstructorChanges(),
+      ]);
       resetCountdown();
     } else if (data.status === "already_refreshing") {
       showToast("Sync already in progress.", "info");
@@ -902,7 +1047,7 @@ function renderTopRadarFeed() {
             </div>
             <div class="radar-item-title">${escapeHtml(c.title)}</div>
             <div class="radar-item-meta">
-              <span>Instructor: ${escapeHtml(c.instructor || "TBA")}</span>
+              <span class="instr-cell">Instructor: ${instructorHtml(c)}</span>
               <span>Room: ${escapeHtml(c.classroom || "TBA")}</span>
               <span class="radar-sched">${scheduleHtml(c.schedule_raw || c.time_range)}</span>
             </div>
@@ -993,7 +1138,7 @@ function renderTopRadarFeed() {
             </div>
             <div class="radar-item-title">${escapeHtml(c.title)}</div>
             <div class="radar-item-meta">
-              <span>Instructor: ${escapeHtml(c.instructor || "TBA")}</span>
+              <span class="instr-cell">Instructor: ${instructorHtml(c)}</span>
               <span>Room: ${escapeHtml(c.classroom || "TBA")}</span>
               <span class="radar-sched">${scheduleHtml(c.schedule_raw || c.time_range)}</span>
             </div>
@@ -1329,6 +1474,7 @@ function renderCourses() {
     if (state.selectedStatus === "full" && c.available > 0) return false;
     if (state.selectedStatus === "watched" && !c.is_watched) return false;
     if (state.selectedStatus === "new" && !c.is_new) return false;
+    if (state.selectedStatus === "teacher" && !hasRecentInstructorChange(c)) return false;
 
     if (state.selectedDay !== "ALL") {
       if (!c.days || !c.days.includes(state.selectedDay)) return false;
@@ -1453,7 +1599,7 @@ function renderCourseCard(c) {
       <div class="course-meta">
         <div class="meta-row">
           <span class="meta-label">Instructor:</span>
-          <strong class="meta-strong">${escapeHtml(c.instructor || "TBA")}</strong>
+          <strong class="meta-strong instr-cell">${instructorHtml(c)}</strong>
         </div>
         <div class="meta-row">
           <span class="meta-label">Room:</span>
@@ -1534,7 +1680,7 @@ function renderCourseTable(courses) {
                       ${c.is_new ? `<span class="badge-new-pill">NEW</span>` : ""}
                     </td>
                     <td class="td-title">${escapeHtml(c.title)}</td>
-                    <td class="td-instr" data-label="Instructor">${escapeHtml(c.instructor || "TBA")}</td>
+                    <td class="td-instr" data-label="Instructor"><span class="instr-cell">${instructorHtml(c)}</span></td>
                     <td class="table-schedule td-sched" data-label="Schedule">${scheduleHtml(c.schedule_raw || c.time_range)}</td>
                     <td class="td-room" data-label="Room">${escapeHtml(c.classroom || "TBA")}</td>
                     <td class="table-seats mono-num td-seats"><strong>${c.available}</strong> / ${c.capacity}<span class="td-seats-word"> seats</span></td>
@@ -2297,6 +2443,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (radarViewNewBtn) {
     radarViewNewBtn.addEventListener("click", () => filterToStatus("new"));
   }
+
+  const radarViewTeacherBtn = document.getElementById("radar-view-teacher-btn");
+  if (radarViewTeacherBtn) {
+    radarViewTeacherBtn.addEventListener("click", () => filterToStatus("teacher"));
+  }
+
+  document.querySelectorAll(".chip[data-instr-kind]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.instructorKindFilter = chip.dataset.instrKind;
+      renderInstructorChanges();
+    });
+  });
 
   // Search Input
   const searchInput = document.getElementById("search-input");

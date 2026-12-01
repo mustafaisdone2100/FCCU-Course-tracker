@@ -148,6 +148,22 @@ def init_db():
             "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('send_welcome_email', 'true')"
         )
 
+        # Instructor changes: a section's teacher changed, became TBD, or was assigned from TBD.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS instructor_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uniqueness TEXT NOT NULL,
+                term TEXT NOT NULL,
+                course_code TEXT NOT NULL,
+                section TEXT NOT NULL,
+                title TEXT NOT NULL,
+                old_instructor TEXT,
+                new_instructor TEXT,
+                change_kind TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
         # Email delivery log: every alert / welcome / test email and whether the provider accepted it.
         # Also used for the per-section alert cooldown.
         cursor.execute("""
@@ -181,6 +197,7 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_removed_term ON removed_sections(term)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_removed_at ON removed_sections(removed_at DESC)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_log_created ON email_log(created_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_instr_changes_term ON instructor_changes(term, created_at DESC)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_log_cooldown ON email_log(to_email, uniqueness, alert_type, created_at)")
 
 
@@ -208,6 +225,10 @@ def init_db():
             cursor.execute("ALTER TABLE courses ADD COLUMN first_seen_at TIMESTAMP DEFAULT NULL")
         if "is_new" not in col_names:
             cursor.execute("ALTER TABLE courses ADD COLUMN is_new INTEGER DEFAULT 0")
+        if "prev_instructor" not in col_names:
+            cursor.execute("ALTER TABLE courses ADD COLUMN prev_instructor TEXT DEFAULT NULL")
+        if "instructor_changed_at" not in col_names:
+            cursor.execute("ALTER TABLE courses ADD COLUMN instructor_changed_at TEXT DEFAULT NULL")
 
         conn.commit()
         logger.info("Database initialized successfully.")
@@ -269,6 +290,10 @@ def seed_initial_data():
                         :capacity, :available, :enrolled, :seat_status, :is_full, :location, :cid, :last_updated_at, :first_seen_at, :is_new
                     )
                 """, course_list)
+                cursor.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('instructor_baseline_pending', 'true') "
+                    "ON CONFLICT(key) DO UPDATE SET value = 'true'"
+                )
                 conn.commit()
                 logger.info(f"Seeded {len(course_list)} courses from seed file.")
             except Exception as e:
@@ -315,26 +340,79 @@ def purge_non_undergraduate_courses():
             cursor.executemany("DELETE FROM alerts WHERE uniqueness = ?", [(u,) for u in to_delete])
             cursor.executemany("DELETE FROM seat_history WHERE uniqueness = ?", [(u,) for u in to_delete])
             cursor.executemany("DELETE FROM removed_sections WHERE uniqueness = ?", [(u,) for u in to_delete])
+            cursor.executemany("DELETE FROM instructor_changes WHERE uniqueness = ?", [(u,) for u in to_delete])
             conn.commit()
             logger.info(f"Purged {len(to_delete)} non-undergraduate/pharmacy/IE course sections from database.")
+
+_TBD_VALUES = {"", "TBA", "TBD", "STAFF", "N/A", "NA", "-"}
+
+
+def normalize_instructor(name: Optional[str]) -> str:
+    """Comparable form of an instructor name; every flavour of 'to be decided' becomes TBD."""
+    cleaned = " ".join(str(name or "").split()).upper()
+    return "TBD" if cleaned in _TBD_VALUES else cleaned
+
+
+def display_instructor(name: Optional[str]) -> str:
+    cleaned = " ".join(str(name or "").split())
+    return "TBD" if cleaned.upper() in _TBD_VALUES else cleaned
+
+
+def instructor_change_kind(old_norm: str, new_norm: str) -> str:
+    if new_norm == "TBD":
+        return "BECAME_TBD"
+    if old_norm == "TBD":
+        return "ASSIGNED"
+    return "CHANGED"
+
+
+def get_instructor_changes(term: str, days: int = 14, limit: int = 200) -> List[Dict[str, Any]]:
+    """Recent instructor changes for a term, newest first."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT ic.*, c.available, c.capacity, c.instructor AS current_instructor,
+                   (c.uniqueness IS NULL) AS section_removed
+            FROM instructor_changes ic
+            LEFT JOIN courses c ON c.uniqueness = ic.uniqueness
+            WHERE ic.term = ? AND ic.created_at >= ?
+            ORDER BY ic.created_at DESC, ic.id DESC
+            LIMIT ?
+            """,
+            (term, cutoff, max(1, min(int(limit), 500))),
+        ).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            d["section_removed"] = bool(d["section_removed"])
+            result.append(d)
+        return result
+
 
 def save_courses_and_detect_changes(
     courses: List[Dict[str, Any]],
     term: str
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Saves or updates course records.
     Detects seat changes compared to previous record:
     - Generates SEAT_OPENED alert if old_available == 0 and new_available > 0.
     - Generates SEAT_TAKEN or COURSE_FULL event.
-    Returns (seat_changes, new_alerts).
+    - Records instructor changes (teacher changed, became TBD, or assigned).
+    Returns (seat_changes, new_alerts, instructor_changes).
     """
     if not courses:
-        return [], []
+        return [], [], []
 
     now_iso = datetime.now(timezone.utc).isoformat()
     seat_changes = []
     new_alerts = []
+    instructor_changes = []
+
+    # After seeding from the bundled (older) catalog, the first real sync only sets the
+    # instructor baseline; differences against stale seed data are not real changes.
+    track_instructors = get_app_setting("instructor_baseline_pending", "false") != "true"
 
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -456,6 +534,37 @@ def save_courses_and_detect_changes(
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (uniq, c["course_code"], c["section"], c["title"], term, old_avail, new_avail, new_cap, change_type, now_iso))
 
+            # Instructor changed / became TBD / assigned (independent of seat changes)
+            if old is not None and track_instructors:
+                old_norm = normalize_instructor(old.get("instructor"))
+                new_norm = normalize_instructor(c.get("instructor"))
+                if old_norm != new_norm:
+                    change = {
+                        "uniqueness": uniq,
+                        "term": term,
+                        "course_code": c["course_code"],
+                        "section": c["section"],
+                        "title": c["title"],
+                        "old_instructor": display_instructor(old.get("instructor")),
+                        "new_instructor": display_instructor(c.get("instructor")),
+                        "change_kind": instructor_change_kind(old_norm, new_norm),
+                        "created_at": now_iso,
+                    }
+                    instructor_changes.append(change)
+                    cursor.execute("""
+                        INSERT INTO instructor_changes (
+                            uniqueness, term, course_code, section, title,
+                            old_instructor, new_instructor, change_kind, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        uniq, term, change["course_code"], change["section"], change["title"],
+                        change["old_instructor"], change["new_instructor"], change["change_kind"], now_iso,
+                    ))
+                    logger.info(
+                        f"Instructor change: {c['course_code']} Sec {c['section']}: "
+                        f"{change['old_instructor']} -> {change['new_instructor']}"
+                    )
+
             # Upsert into courses table
             days_json = json.dumps(c.get("days", []))
             cursor.execute("""
@@ -539,10 +648,21 @@ def save_courses_and_detect_changes(
 
             cursor.execute("DELETE FROM courses WHERE uniqueness = ?", (rem_uniq,))
 
+        # Remember the previous teacher on the course row so the table can show "was X"
+        for ch in instructor_changes:
+            cursor.execute(
+                "UPDATE courses SET prev_instructor = ?, instructor_changed_at = ? WHERE uniqueness = ?",
+                (ch["old_instructor"], ch["created_at"], ch["uniqueness"]),
+            )
+
         cleanup_expired_new_sections(cursor)
         conn.commit()
 
-    return seat_changes, new_alerts
+    if not track_instructors:
+        set_app_setting("instructor_baseline_pending", "false")
+        logger.info("Instructor baseline set from live Empower data; changes are tracked from now on.")
+
+    return seat_changes, new_alerts, instructor_changes
 
 def cleanup_expired_new_sections(cursor):
     """Expire is_new flag for courses older than 3 days."""

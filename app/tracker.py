@@ -75,7 +75,7 @@ class CourseTrackerManager:
             courses = await asyncio.to_thread(self.scraper.fetch_and_parse, term)
             
             # Detect changes and save to SQLite
-            changes, alerts = await asyncio.to_thread(
+            changes, alerts, instructor_changes = await asyncio.to_thread(
                 save_courses_and_detect_changes, courses, term
             )
 
@@ -85,7 +85,13 @@ class CourseTrackerManager:
 
             stats = await asyncio.to_thread(get_stats, term)
 
-            logger.info(f"Sync complete for {term}. Courses: {len(courses)}, Changes: {len(changes)}, Alerts: {len(alerts)}")
+            logger.info(
+                f"Sync complete for {term}. Courses: {len(courses)}, Changes: {len(changes)}, "
+                f"Alerts: {len(alerts)}, Instructor changes: {len(instructor_changes)}"
+            )
+
+            if instructor_changes:
+                await self.broadcast("instructor_changes", {"term": term, "changes": instructor_changes})
 
             # Broadcast seat opened alerts
             for alert in alerts:
@@ -99,6 +105,7 @@ class CourseTrackerManager:
                 "courses_count": len(courses),
                 "changes_count": len(changes),
                 "alerts_count": len(alerts),
+                "instructor_changes_count": len(instructor_changes),
                 "last_sync": now_iso,
                 "stats": stats
             })
@@ -109,6 +116,7 @@ class CourseTrackerManager:
                 "courses_count": len(courses),
                 "changes": changes,
                 "alerts": alerts,
+                "instructor_changes": instructor_changes,
                 "last_sync": now_iso
             }
 
