@@ -1337,16 +1337,80 @@ def was_recently_emailed(to_email: str, uniqueness: str, alert_type: str, minute
         return row is not None
 
 
-def get_email_log(limit: int = 50) -> List[Dict[str, Any]]:
-    """Most recent email send attempts, newest first."""
+def get_email_log(
+    limit: int = 50,
+    offset: int = 0,
+    kind: Optional[str] = None,
+    success: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    """Email send attempts, newest first, optionally filtered by kind (alert/welcome/test/digest) and result."""
+    query = "SELECT * FROM email_log WHERE 1=1"
+    params: List[Any] = []
+    if kind:
+        query += " AND kind = ?"
+        params.append(kind)
+    if success is not None:
+        query += " AND success = ?"
+        params.append(1 if success else 0)
+    query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params.extend([max(1, min(int(limit), 1000)), max(0, int(offset))])
     with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM email_log ORDER BY created_at DESC, id DESC LIMIT ?",
-            (max(1, min(int(limit), 500)),),
-        ).fetchall()
+        rows = conn.execute(query, params).fetchall()
         result = []
         for r in rows:
             d = dict(r)
             d["success"] = bool(d["success"])
             result.append(d)
         return result
+
+
+def count_email_log() -> Dict[str, int]:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(success), 0) AS sent, "
+            "COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0) AS failed FROM email_log"
+        ).fetchone()
+        return {"total": row["total"], "sent": row["sent"], "failed": row["failed"]}
+
+
+def get_all_subscriptions(include_inactive: bool = False) -> List[Dict[str, Any]]:
+    """Every subscription (active by default) with course info and how many alert emails it got."""
+    query = """
+        SELECT s.id, s.email, s.course_code, s.section, s.uniqueness, s.term,
+               s.notify_seat_open, s.notify_new_section, s.created_at, s.last_notified_at, s.is_active,
+               COALESCE(c.title, (SELECT title FROM courses WHERE course_code = s.course_code LIMIT 1)) AS title,
+               c.available, c.capacity, c.instructor,
+               (SELECT COUNT(*) FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind = 'alert' AND e.success = 1) AS alerts_sent,
+               (SELECT COUNT(*) FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind = 'alert' AND e.success = 0) AS alerts_failed,
+               (SELECT MAX(e.created_at) FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind = 'alert' AND e.success = 1) AS last_alert_at,
+               (SELECT e.success FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind IN ('alert', 'welcome')
+                 ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS last_email_ok,
+               (SELECT e.kind FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind IN ('alert', 'welcome')
+                 ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS last_email_kind,
+               (SELECT e.created_at FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind IN ('alert', 'welcome')
+                 ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS last_email_at,
+               (SELECT e.detail FROM email_log e
+                 WHERE e.subscription_id = s.id AND e.kind IN ('alert', 'welcome')
+                 ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS last_email_detail
+        FROM email_subscriptions s
+        LEFT JOIN courses c ON c.uniqueness = s.uniqueness
+    """
+    if not include_inactive:
+        query += " WHERE s.is_active = 1"
+    query += " ORDER BY s.email ASC, s.course_code ASC, s.section ASC"
+    with get_connection() as conn:
+        rows = conn.execute(query).fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        for key in ("notify_seat_open", "notify_new_section", "is_active"):
+            d[key] = bool(d[key])
+        d["last_email_ok"] = None if d["last_email_ok"] is None else bool(d["last_email_ok"])
+        result.append(d)
+    return result

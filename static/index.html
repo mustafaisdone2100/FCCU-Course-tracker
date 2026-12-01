@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=doom8" />
+  <link rel="stylesheet" href="/static/styles.css?v=doom9" />
   <link rel="icon" type="image/png" href="/static/fccu-logo.png" />
 </head>
 <body>
@@ -81,6 +81,10 @@
               <button type="button" id="menu-my-alerts-btn" class="menu-item" role="menuitem">
                 <span aria-hidden="true">✉️</span>
                 <span>My Email Alerts</span>
+              </button>
+              <button type="button" id="menu-all-alerts-btn" class="menu-item" role="menuitem">
+                <span aria-hidden="true">📋</span>
+                <span>All Alerts &amp; Emails</span>
               </button>
             </div>
 
@@ -515,6 +519,82 @@
     </div>
   </div>
 
+  <!-- Admin unlock (password) -->
+  <div id="admin-login-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="admin-login-title">
+    <div class="modal-content modal-narrow forged-plate">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span aria-hidden="true">🔒</span>
+          <h3 id="admin-login-title">Admin Unlock</h3>
+        </div>
+        <button type="button" class="btn btn-iron btn-icon-only" data-close-modal="admin-login-modal" aria-label="Close admin unlock">✕</button>
+      </div>
+      <form id="admin-login-form" class="modal-body" autocomplete="on">
+        <p class="modal-intro">This shows student email addresses, so it needs the admin password (ADMIN_PASSWORD on Render). This browser remembers it until you lock it again.</p>
+        <label for="admin-password-input" class="sr-only">Admin password</label>
+        <input type="password" id="admin-password-input" class="input-text" placeholder="Admin password" autocomplete="current-password" required />
+        <div id="admin-login-status" class="test-email-status is-hidden"></div>
+        <button type="submit" class="btn btn-emerald">Unlock</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- All Alerts & Emails (admin) -->
+  <div id="admin-alerts-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="admin-alerts-title">
+    <div class="modal-content modal-wide forged-plate">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span aria-hidden="true">📋</span>
+          <h3 id="admin-alerts-title">All Alerts &amp; Emails</h3>
+        </div>
+        <div class="modal-header-actions">
+          <button type="button" id="admin-lock-btn" class="btn btn-iron btn-sm" title="Forget the admin password on this browser">🔒 Lock</button>
+          <button type="button" class="btn btn-iron btn-icon-only" data-close-modal="admin-alerts-modal" aria-label="Close all alerts">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="admin-tabs" role="tablist">
+          <button type="button" class="chip active" role="tab" data-admin-tab="alerts">Active alerts (<span id="admin-alerts-count" class="mono-num">0</span>)</button>
+          <button type="button" class="chip" role="tab" data-admin-tab="emails">Emails sent (<span id="admin-emails-count" class="mono-num">0</span>)</button>
+        </div>
+
+        <!-- Alerts tab -->
+        <div id="admin-tab-alerts" class="admin-tab-panel">
+          <div id="admin-alerts-summary" class="admin-summary"></div>
+          <div class="admin-toolbar">
+            <input type="search" id="admin-alerts-search" class="input-text" placeholder="Search email, course or section..." />
+            <label class="admin-check"><input type="checkbox" id="admin-show-cancelled" /> Show cancelled</label>
+            <button type="button" id="admin-alerts-csv-btn" class="btn btn-iron btn-sm">📥 CSV</button>
+            <button type="button" id="admin-alerts-refresh-btn" class="btn btn-iron btn-sm">↻ Refresh</button>
+          </div>
+          <div class="admin-table-wrap"><table class="admin-table" id="admin-alerts-table"></table></div>
+        </div>
+
+        <!-- Emails tab -->
+        <div id="admin-tab-emails" class="admin-tab-panel is-hidden">
+          <div id="admin-emails-summary" class="admin-summary"></div>
+          <div class="admin-toolbar">
+            <input type="search" id="admin-emails-search" class="input-text" placeholder="Search email or course..." />
+            <select id="admin-emails-kind" class="input-select">
+              <option value="">All types</option>
+              <option value="alert">Seat / section alerts</option>
+              <option value="welcome">Welcome</option>
+              <option value="digest">Your summaries</option>
+              <option value="test">Tests</option>
+            </select>
+            <select id="admin-emails-status" class="input-select">
+              <option value="">Sent &amp; failed</option>
+              <option value="sent">Sent only</option>
+              <option value="failed">Failed only</option>
+            </select>
+            <button type="button" id="admin-emails-refresh-btn" class="btn btn-iron btn-sm">↻ Refresh</button>
+          </div>
+          <div class="admin-table-wrap"><table class="admin-table" id="admin-emails-table"></table></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast notifications -->
   <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
 
@@ -528,6 +608,6 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=doom8"></script>
+  <script src="/static/app.js?v=doom9"></script>
 </body>
 </html>

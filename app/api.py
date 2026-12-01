@@ -5,7 +5,10 @@ import io
 import json
 import logging
 from typing import Optional, Dict, Any
-from fastapi import APIRouter, Query, HTTPException, Request
+import hmac
+import time
+from collections import defaultdict, deque
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from app.config import (
@@ -29,6 +32,8 @@ from app.database import (
     get_app_setting,
     set_app_setting,
     get_email_log,
+    count_email_log,
+    get_all_subscriptions,
     get_instructor_changes,
 )
 from app import persistence
@@ -46,6 +51,36 @@ from app.tracker import tracker_manager
 
 logger = logging.getLogger("fccu.api")
 router = APIRouter(prefix="/api")
+
+# ------------------------------------------------------------------
+# Admin password (X-Admin-Key header) for pages that show student emails
+# ------------------------------------------------------------------
+_failed_admin_attempts: Dict[str, deque] = defaultdict(deque)
+_ADMIN_MAX_FAILURES = 10
+_ADMIN_FAILURE_WINDOW = 600  # seconds
+
+
+def require_admin(request: Request) -> None:
+    from app.config import ADMIN_PASSWORD
+
+    if not ADMIN_PASSWORD:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin password not set. Add ADMIN_PASSWORD in Render > Environment, then redeploy.",
+        )
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
+    attempts = _failed_admin_attempts[ip]
+    now = time.time()
+    while attempts and now - attempts[0] > _ADMIN_FAILURE_WINDOW:
+        attempts.popleft()
+    if len(attempts) >= _ADMIN_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail="Too many wrong passwords. Try again in 10 minutes.")
+
+    supplied = request.headers.get("x-admin-key", "")
+    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        attempts.append(now)
+        raise HTTPException(status_code=401, detail="Wrong admin password.")
+    attempts.clear()
 
 @router.get("/ping")
 @router.head("/ping")
@@ -80,7 +115,7 @@ def get_admin_settings():
         "send_welcome_email": get_app_setting("send_welcome_email", "true").lower() == "true"
     }
 
-@router.post("/admin/settings")
+@router.post("/admin/settings", dependencies=[Depends(require_admin)])
 def update_admin_settings(payload: Dict[str, Any]):
     """Update persistent admin settings (e.g., welcome email toggle)."""
     if "send_welcome_email" in payload:
@@ -255,7 +290,7 @@ def admin_digest_status():
     """Whether change summary emails are on, how often, and when the last one was sent."""
     return digest.status()
 
-@router.post("/admin/digest/test")
+@router.post("/admin/digest/test", dependencies=[Depends(require_admin)])
 async def admin_digest_test(minutes: int = Query(60, ge=5, le=1440)):
     """Send a test change summary covering the last N minutes to ADMIN_EMAIL right now."""
     from datetime import datetime, timedelta, timezone
@@ -344,10 +379,43 @@ def email_status():
         "hint": sender["hint"],
     }
 
-@router.get("/email/log")
-def email_log(limit: int = Query(30, ge=1, le=200)):
-    """Recent email send attempts (alerts, welcome and test emails) with delivery result."""
-    return {"log": get_email_log(limit)}
+@router.get("/email/log", dependencies=[Depends(require_admin)])
+def email_log(
+    limit: int = Query(30, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    kind: Optional[str] = Query(None, pattern="^(alert|welcome|test|digest)$"),
+    status: Optional[str] = Query(None, pattern="^(sent|failed)$"),
+):
+    """Email send attempts (alerts, welcome, test and summary emails) with delivery result. Admin only."""
+    success = None if status is None else status == "sent"
+    return {
+        "log": get_email_log(limit, offset=offset, kind=kind, success=success),
+        "totals": count_email_log(),
+    }
+
+@router.get("/admin/check", dependencies=[Depends(require_admin)])
+def admin_check():
+    """Lets the page verify the admin password."""
+    return {"ok": True}
+
+@router.get("/admin/subscriptions", dependencies=[Depends(require_admin)])
+def admin_list_subscriptions(include_inactive: bool = Query(False)):
+    """Every student alert with its course and email delivery history. Admin only."""
+    subs = get_all_subscriptions(include_inactive=include_inactive)
+    active = [s for s in subs if s["is_active"]]
+    return {
+        "subscriptions": subs,
+        "active_count": len(active),
+        "student_count": len({s["email"] for s in active}),
+        "course_count": len({s["course_code"] for s in active}),
+    }
+
+@router.delete("/admin/subscriptions/{sub_id}", dependencies=[Depends(require_admin)])
+def admin_remove_subscription(sub_id: int):
+    """Cancel any student's alert from the admin list."""
+    if not remove_email_subscription(sub_id):
+        raise HTTPException(status_code=404, detail="Alert not found or already cancelled.")
+    return {"success": True}
 
 @router.post("/email/test")
 async def send_direct_test_email(payload: Dict[str, str]):

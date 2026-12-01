@@ -295,11 +295,12 @@ function updateWelcomeEmailBtnUI() {
 async function toggleWelcomeEmailSetting() {
   const nextVal = !state.sendWelcomeEmail;
   try {
-    const res = await fetch("/api/admin/settings", {
+    const res = await adminFetch("/api/admin/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ send_welcome_email: nextVal }),
-    });
+    }, toggleWelcomeEmailSetting);
+    if (!res) return;
     const data = await res.json();
     state.sendWelcomeEmail = Boolean(data.send_welcome_email);
     updateWelcomeEmailBtnUI();
@@ -2129,7 +2130,8 @@ async function updateEmailProviderBadge() {
 async function sendTestDigest() {
   showToast("Sending a test summary of the last hour's changes...", "info");
   try {
-    const res = await fetch("/api/admin/digest/test?minutes=60", { method: "POST" });
+    const res = await adminFetch("/api/admin/digest/test?minutes=60", { method: "POST" }, sendTestDigest);
+    if (!res) return;
     const data = await res.json();
     if (!res.ok) {
       showToast(data.detail || "Could not send the test summary.", "warning");
@@ -2145,6 +2147,337 @@ async function sendTestDigest() {
   } catch (e) {
     showToast("Could not send the test summary.", "warning");
   }
+}
+
+// ==========================================
+// Admin: password unlock, All Alerts & Emails
+// ==========================================
+
+const ADMIN_KEY_STORAGE = "fccu_admin_key";
+let pendingAdminAction = null;
+
+function getAdminKey() {
+  try {
+    return localStorage.getItem(ADMIN_KEY_STORAGE) || "";
+  } catch (e) {
+    return state.adminKeyFallback || "";
+  }
+}
+
+function setAdminKey(value) {
+  state.adminKeyFallback = value || "";
+  try {
+    if (value) localStorage.setItem(ADMIN_KEY_STORAGE, value);
+    else localStorage.removeItem(ADMIN_KEY_STORAGE);
+  } catch (e) {
+    /* storage unavailable: keep it in memory for this visit */
+  }
+}
+
+// fetch() for admin-only endpoints. Returns null (after asking for the password) when locked.
+async function adminFetch(url, options = {}, retryAction = null) {
+  const key = getAdminKey();
+  if (!key) {
+    requireAdmin(retryAction);
+    return null;
+  }
+  const headers = Object.assign({}, options.headers || {}, { "X-Admin-Key": key });
+  const res = await fetch(url, Object.assign({}, options, { headers }));
+  if (res.status === 401) {
+    setAdminKey("");
+    showToast("Admin password needed (or it changed).", "warning");
+    requireAdmin(retryAction);
+    return null;
+  }
+  if (res.status === 503 || res.status === 429) {
+    const data = await res.json().catch(() => ({}));
+    showToast(data.detail || "Admin tools unavailable.", "warning");
+    return null;
+  }
+  return res;
+}
+
+function requireAdmin(onUnlock) {
+  pendingAdminAction = typeof onUnlock === "function" ? onUnlock : null;
+  const statusEl = document.getElementById("admin-login-status");
+  if (statusEl) statusEl.className = "test-email-status is-hidden";
+  openModal("admin-login-modal");
+  const input = document.getElementById("admin-password-input");
+  if (input) {
+    input.value = "";
+    setTimeout(() => input.focus(), 50);
+  }
+}
+
+async function submitAdminLogin(e) {
+  e.preventDefault();
+  const input = document.getElementById("admin-password-input");
+  const statusEl = document.getElementById("admin-login-status");
+  const key = (input ? input.value : "").trim();
+  if (!key) return;
+  const show = (cls, text) => {
+    if (!statusEl) return;
+    statusEl.className = `test-email-status ${cls}`;
+    statusEl.textContent = text;
+  };
+  show("is-info", "Checking...");
+  try {
+    const res = await fetch("/api/admin/check", { headers: { "X-Admin-Key": key } });
+    if (res.ok) {
+      setAdminKey(key);
+      closeModal("admin-login-modal");
+      showToast("Admin tools unlocked on this browser.", "success");
+      const action = pendingAdminAction;
+      pendingAdminAction = null;
+      if (action) action();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    show("is-error", data.detail || "Wrong password.");
+  } catch (err) {
+    show("is-error", "Could not reach the server.");
+  }
+}
+
+function formatAdminTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return escapeHtml(iso);
+  return escapeHtml(d.toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }));
+}
+
+state.admin = { subs: [], emails: [], totals: null, tab: "alerts", loadedAt: null };
+
+function openAdminAlerts() {
+  if (!getAdminKey()) {
+    requireAdmin(openAdminAlerts);
+    return;
+  }
+  openModal("admin-alerts-modal");
+  switchAdminTab(state.admin.tab);
+  loadAdminAlerts();
+  loadAdminEmails();
+}
+
+function switchAdminTab(tab) {
+  state.admin.tab = tab;
+  document.querySelectorAll("[data-admin-tab]").forEach((b) => {
+    const on = b.dataset.adminTab === tab;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.getElementById("admin-tab-alerts").classList.toggle("is-hidden", tab !== "alerts");
+  document.getElementById("admin-tab-emails").classList.toggle("is-hidden", tab !== "emails");
+}
+
+async function loadAdminAlerts() {
+  const table = document.getElementById("admin-alerts-table");
+  if (table) table.innerHTML = `<tbody><tr><td class="admin-empty">Loading...</td></tr></tbody>`;
+  const includeCancelled = document.getElementById("admin-show-cancelled").checked;
+  try {
+    const res = await adminFetch(`/api/admin/subscriptions?include_inactive=${includeCancelled}`, {}, openAdminAlerts);
+    if (!res) return;
+    const data = await res.json();
+    state.admin.subs = data.subscriptions || [];
+    const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setText("admin-alerts-count", data.active_count || 0);
+    const summary = document.getElementById("admin-alerts-summary");
+    if (summary) {
+      summary.innerHTML = `
+        <span><strong class="mono-num">${data.active_count || 0}</strong> active alerts</span>
+        <span><strong class="mono-num">${data.student_count || 0}</strong> students</span>
+        <span><strong class="mono-num">${data.course_count || 0}</strong> courses</span>`;
+    }
+    renderAdminAlerts();
+  } catch (e) {
+    if (table) table.innerHTML = `<tbody><tr><td class="admin-empty">Could not load alerts.</td></tr></tbody>`;
+  }
+}
+
+function adminAlertFor(s) {
+  const parts = [];
+  if (s.notify_seat_open) parts.push("Seat opens");
+  if (s.notify_new_section) parts.push("New section");
+  return parts.join(" + ") || "—";
+}
+
+function adminLastEmailCell(s) {
+  if (s.last_email_ok === null || s.last_email_ok === undefined) {
+    return `<span class="admin-muted">No email yet</span>`;
+  }
+  const kind = s.last_email_kind === "welcome" ? "Welcome" : "Alert";
+  const badge = s.last_email_ok
+    ? `<span class="admin-badge is-ok">Sent</span>`
+    : `<span class="admin-badge is-failed" title="${escapeHtml(s.last_email_detail || "")}">Failed</span>`;
+  return `${badge} <span class="admin-muted">${kind} · ${formatAdminTime(s.last_email_at)}</span>`;
+}
+
+function renderAdminAlerts() {
+  const table = document.getElementById("admin-alerts-table");
+  if (!table) return;
+  const q = (document.getElementById("admin-alerts-search").value || "").trim().toLowerCase();
+  const rows = state.admin.subs.filter((s) =>
+    !q || `${s.email} ${s.course_code} ${s.section} ${s.title || ""}`.toLowerCase().includes(q)
+  );
+  if (!rows.length) {
+    table.innerHTML = `<tbody><tr><td class="admin-empty">${state.admin.subs.length ? "No alerts match your search." : "No alerts yet. Add one with the Subscribe button on any section."}</td></tr></tbody>`;
+    return;
+  }
+  table.innerHTML = `
+    <thead><tr>
+      <th>Student</th><th>Course</th><th>Alert for</th><th>Seats now</th>
+      <th>Added</th><th>Alerts sent</th><th>Last email</th><th></th>
+    </tr></thead>
+    <tbody>${rows.map((s) => {
+      const sec = s.section && s.section !== "ALL" ? `Sec ${escapeHtml(s.section)}` : "All sections";
+      const seats = s.capacity != null
+        ? `<span class="mono-num">${s.available} / ${s.capacity}</span>`
+        : `<span class="admin-muted">${s.section === "ALL" ? "—" : "Not listed"}</span>`;
+      const sent = `<span class="mono-num">${s.alerts_sent || 0}</span>${s.alerts_failed ? ` <span class="admin-badge is-failed">${s.alerts_failed} failed</span>` : ""}`;
+      const action = s.is_active
+        ? `<button type="button" class="btn btn-iron btn-xs" data-admin-remove="${s.id}">Remove</button>`
+        : `<span class="admin-badge">Cancelled</span>`;
+      return `
+        <tr class="${s.is_active ? "" : "is-cancelled"}">
+          <td class="admin-email" data-label="Student"><div class="admin-cell">${escapeHtml(s.email)}</div></td>
+          <td data-label="Course"><div class="admin-cell"><strong>${escapeHtml(s.course_code)}</strong> ${sec}<div class="admin-muted">${escapeHtml(s.title || "")}</div></div></td>
+          <td data-label="Alert for"><div class="admin-cell">${adminAlertFor(s)}</div></td>
+          <td data-label="Seats now"><div class="admin-cell">${seats}</div></td>
+          <td data-label="Added"><div class="admin-cell">${formatAdminTime(s.created_at && !s.created_at.includes("T") ? s.created_at.replace(" ", "T") + "Z" : s.created_at)}</div></td>
+          <td data-label="Alerts sent"><div class="admin-cell">${sent}</div></td>
+          <td data-label="Last email"><div class="admin-cell">${adminLastEmailCell(s)}</div></td>
+          <td class="admin-actions">${action}</td>
+        </tr>`;
+    }).join("")}</tbody>`;
+}
+
+async function adminRemoveAlert(id) {
+  const sub = state.admin.subs.find((s) => String(s.id) === String(id));
+  const label = sub ? `${sub.email} – ${sub.course_code}${sub.section !== "ALL" ? " Sec " + sub.section : ""}` : "this alert";
+  if (!window.confirm(`Remove ${label}? They will stop getting emails for it.`)) return;
+  const res = await adminFetch(`/api/admin/subscriptions/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res) return;
+  if (res.ok) {
+    showToast("Alert removed.", "info");
+    loadAdminAlerts();
+  } else {
+    const data = await res.json().catch(() => ({}));
+    showToast(data.detail || "Could not remove the alert.", "warning");
+  }
+}
+
+async function loadAdminEmails() {
+  const table = document.getElementById("admin-emails-table");
+  if (table) table.innerHTML = `<tbody><tr><td class="admin-empty">Loading...</td></tr></tbody>`;
+  const kind = document.getElementById("admin-emails-kind").value;
+  const status = document.getElementById("admin-emails-status").value;
+  const params = new URLSearchParams({ limit: "500" });
+  if (kind) params.set("kind", kind);
+  if (status) params.set("status", status);
+  try {
+    const res = await adminFetch(`/api/email/log?${params}`, {}, openAdminAlerts);
+    if (!res) return;
+    const data = await res.json();
+    state.admin.emails = data.log || [];
+    const t = data.totals || { total: 0, sent: 0, failed: 0 };
+    const countEl = document.getElementById("admin-emails-count");
+    if (countEl) countEl.textContent = t.total;
+    const summary = document.getElementById("admin-emails-summary");
+    if (summary) {
+      summary.innerHTML = `
+        <span><strong class="mono-num">${t.total}</strong> emails in total</span>
+        <span class="is-ok"><strong class="mono-num">${t.sent}</strong> sent</span>
+        <span class="${t.failed ? "is-failed" : ""}"><strong class="mono-num">${t.failed}</strong> failed</span>`;
+    }
+    renderAdminEmails();
+  } catch (e) {
+    if (table) table.innerHTML = `<tbody><tr><td class="admin-empty">Could not load emails.</td></tr></tbody>`;
+  }
+}
+
+function renderAdminEmails() {
+  const table = document.getElementById("admin-emails-table");
+  if (!table) return;
+  const q = (document.getElementById("admin-emails-search").value || "").trim().toLowerCase();
+  const rows = state.admin.emails.filter((r) =>
+    !q || `${r.to_email} ${r.course_code || ""} ${r.section || ""}`.toLowerCase().includes(q)
+  );
+  if (!rows.length) {
+    table.innerHTML = `<tbody><tr><td class="admin-empty">No emails match.</td></tr></tbody>`;
+    return;
+  }
+  const kindLabel = { alert: "Alert", welcome: "Welcome", test: "Test", digest: "Summary" };
+  const typeLabel = { SEAT_OPENED: "Seat opened", NEW_SECTION: "New section" };
+  table.innerHTML = `
+    <thead><tr><th>Time</th><th>Type</th><th>To</th><th>Course</th><th>Status</th></tr></thead>
+    <tbody>${rows.map((r) => {
+      const course = r.course_code
+        ? `${escapeHtml(r.course_code)}${r.section && r.section !== "ALL" ? " Sec " + escapeHtml(r.section) : ""}`
+        : `<span class="admin-muted">—</span>`;
+      const type = `${escapeHtml(kindLabel[r.kind] || r.kind)}${r.alert_type ? `<div class="admin-muted">${escapeHtml(typeLabel[r.alert_type] || r.alert_type)}</div>` : ""}`;
+      const status = r.success
+        ? `<span class="admin-badge is-ok">Sent</span>`
+        : `<span class="admin-badge is-failed">Failed</span><div class="admin-error">${escapeHtml(r.detail || "")}</div>`;
+      return `
+        <tr>
+          <td data-label="Time" class="mono-num"><div class="admin-cell">${formatAdminTime(r.created_at)}</div></td>
+          <td data-label="Type"><div class="admin-cell">${type}</div></td>
+          <td data-label="To" class="admin-email"><div class="admin-cell">${escapeHtml(r.to_email)}</div></td>
+          <td data-label="Course"><div class="admin-cell">${course}</div></td>
+          <td data-label="Status"><div class="admin-cell">${status}</div></td>
+        </tr>`;
+    }).join("")}</tbody>`;
+}
+
+function exportAdminAlertsCSV() {
+  const rows = state.admin.subs;
+  if (!rows.length) {
+    showToast("No alerts to export.", "warning");
+    return;
+  }
+  const esc = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const header = ["Email", "Course", "Section", "Title", "Alert for", "Seats now", "Added", "Alerts sent", "Last email", "Last email status", "Active"];
+  const lines = [header.map(esc).join(",")].concat(rows.map((s) => [
+    s.email, s.course_code, s.section, s.title || "", adminAlertFor(s),
+    s.capacity != null ? `${s.available}/${s.capacity}` : "", s.created_at || "", s.alerts_sent || 0,
+    s.last_email_at || "", s.last_email_ok == null ? "" : (s.last_email_ok ? "Sent" : "Failed"), s.is_active ? "Yes" : "No",
+  ].map(esc).join(",")));
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `fccu-alerts-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+
+function setupAdminTools() {
+  const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+  on("menu-all-alerts-btn", "click", () => { closeCommandMenu(); openAdminAlerts(); });
+  on("admin-login-form", "submit", submitAdminLogin);
+  on("admin-lock-btn", "click", () => {
+    setAdminKey("");
+    closeModal("admin-alerts-modal");
+    loadEmailLog();
+    showToast("Admin tools locked on this browser.", "info");
+  });
+  on("admin-alerts-search", "input", renderAdminAlerts);
+  on("admin-show-cancelled", "change", loadAdminAlerts);
+  on("admin-alerts-refresh-btn", "click", loadAdminAlerts);
+  on("admin-alerts-csv-btn", "click", exportAdminAlertsCSV);
+  on("admin-emails-search", "input", renderAdminEmails);
+  on("admin-emails-kind", "change", loadAdminEmails);
+  on("admin-emails-status", "change", loadAdminEmails);
+  on("admin-emails-refresh-btn", "click", loadAdminEmails);
+  document.querySelectorAll("[data-admin-tab]").forEach((b) =>
+    b.addEventListener("click", () => switchAdminTab(b.dataset.adminTab))
+  );
+  document.addEventListener("click", (e) => {
+    const rm = e.target.closest("[data-admin-remove]");
+    if (rm) adminRemoveAlert(rm.dataset.adminRemove);
+    const unlock = e.target.closest("[data-admin-unlock]");
+    if (unlock) requireAdmin(loadEmailLog);
+  });
 }
 
 function renderSenderWarning(data) {
@@ -2172,9 +2505,17 @@ function formatEmailLogTime(iso) {
 async function loadEmailLog() {
   const listEl = document.getElementById("email-log-list");
   if (!listEl) return;
+  if (!getAdminKey()) {
+    listEl.innerHTML = `<li class="email-log-empty"><button type="button" class="btn btn-iron btn-sm" data-admin-unlock="email-log">🔒 Unlock to see sent emails</button></li>`;
+    return;
+  }
   listEl.innerHTML = `<li class="email-log-empty">Loading...</li>`;
   try {
-    const res = await fetch("/api/email/log?limit=30");
+    const res = await adminFetch("/api/email/log?limit=30", {}, loadEmailLog);
+    if (!res) {
+      listEl.innerHTML = `<li class="email-log-empty">Locked. Enter the admin password to see sent emails.</li>`;
+      return;
+    }
     const data = await res.json();
     const rows = data.log || [];
     if (!rows.length) {
@@ -2377,6 +2718,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   updateSoundBtnUI();
   updateNotificationBtnUI();
   updateWelcomeEmailBtnUI();
+  setupAdminTools();
 
   // Header & Menu Controls
   const syncNowBtn = document.getElementById("sync-now-btn");

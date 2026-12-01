@@ -231,6 +231,91 @@ def _time_cell(iso: str) -> str:
     return _esc(_pkt(dt).strftime("%H:%M")) if dt else ""
 
 
+WHATSAPP_LINK_MAX_CHARS = 1800  # longer texts make the wa.me link unreliable; the copy box still works
+
+
+def _twelve_hour(dt: datetime) -> str:
+    return _pkt(dt).strftime("%I:%M %p").lstrip("0")
+
+
+def build_whatsapp_text(groups: Dict[str, List[Dict[str, Any]]], since: datetime, until: datetime) -> str:
+    """Plain text with WhatsApp formatting (*bold*), ready to paste into a chat or group."""
+    def line_sec(r: Dict[str, Any]) -> str:
+        return f"{r['course_code']} Sec {r['section']}"
+
+    groups = {k: [dict(r, title=" ".join(str(r.get("title") or "").split())) for r in v] for k, v in groups.items()}
+
+    def teacher_time(r: Dict[str, Any]) -> str:
+        bits = [str(r.get("instructor") or "TBA")]
+        sched = format_schedule(r.get("schedule_raw"))
+        if sched and sched != "Schedule TBA":
+            bits.append(sched)
+        return " · ".join(bits)
+
+    out: List[str] = [f"*FCCU Seat Update* ({_twelve_hour(since)} – {_twelve_hour(until)})", ""]
+
+    if groups["freed"]:
+        out.append("⚡ *Seats opened*")
+        for r in groups["freed"]:
+            n = r["new_available"]
+            out.append(f"• {line_sec(r)} – {n} seat{'s' if n != 1 else ''} open ({r['first_old']}→{n}/{r['capacity']})")
+            out.append(f"   {r.get('title') or ''} | {teacher_time(r)}".rstrip(" |"))
+        out.append("")
+    if groups["new"]:
+        out.append("🆕 *New sections*")
+        for r in groups["new"]:
+            out.append(f"• {line_sec(r)} – {r['new_available']}/{r['capacity']} seats")
+            out.append(f"   {r.get('title') or ''} | {teacher_time(r)}".rstrip(" |"))
+        out.append("")
+    if groups["instructors"]:
+        out.append("👤 *Instructor changes*")
+        for r in groups["instructors"]:
+            out.append(f"• {line_sec(r)}: {r['old_instructor']} → {r['new_instructor']}")
+        out.append("")
+    if groups["removed"]:
+        out.append("❌ *Sections removed*")
+        for r in groups["removed"]:
+            out.append(f"• {line_sec(r)} – {r.get('title') or ''}".rstrip(" –"))
+        out.append("")
+    if groups["full"]:
+        out.append("🔴 *Now full*")
+        out.append("• " + ", ".join(line_sec(r) for r in groups["full"]))
+        out.append("")
+
+    if len(out) == 2:
+        out.append("No changes in this window.")
+        out.append("")
+    out.append("Seats go fast – register on Empower:")
+    out.append(EMPOWER_CATALOG_URL)
+    return "\n".join(out)
+
+
+def _whatsapp_block(text: str) -> str:
+    from urllib.parse import quote
+
+    e_text = html_lib.escape(text)
+    share = ""
+    if len(text) <= WHATSAPP_LINK_MAX_CHARS:
+        link = html_lib.escape("https://wa.me/?text=" + quote(text, safe=""), quote=True)
+        share = f"""
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top: 10px;">
+                <tr>
+                  <td bgcolor="#25D366" style="background-color: #25D366;">
+                    <a href="{link}" target="_blank" style="display: block; padding: 10px 16px; font-size: 14px; font-weight: 700; color: #ffffff; text-decoration: none;">Share on WhatsApp &rarr;</a>
+                  </td>
+                </tr>
+              </table>"""
+    return f"""
+          <tr>
+            <td style="padding: 18px 24px 0 24px;">
+              <h2 style="margin: 0 0 6px 0; font-size: 15px; line-height: 20px; color: #151b18; border-left: 4px solid #25D366; padding-left: 8px;">Copy for WhatsApp</h2>
+              <p style="margin: 0 0 8px 0; font-size: 12px; color: #5b6660;">Long-press (phone) or select (computer) the box below and paste it into WhatsApp, or tap the green button to open WhatsApp with it ready to send.</p>
+              <div style="background-color: #f0f7f2; border: 1px dashed #25D366; padding: 12px 14px; font-family: Arial, Helvetica, sans-serif; font-size: 13px; line-height: 19px; color: #151b18; white-space: pre-wrap; word-break: break-word;">{e_text}</div>
+              {share}
+            </td>
+          </tr>"""
+
+
 def _details_cell(instructor: Optional[str], schedule_raw: Optional[str], iso: str, show_schedule: bool = True) -> str:
     parts = [_esc(instructor or "TBA")]
     if show_schedule:
@@ -289,6 +374,7 @@ def build_digest_html(groups: Dict[str, List[Dict[str, Any]]], since: datetime, 
           </tr>"""
 
     window = f"{_pkt(since).strftime('%d %b, %H:%M')} – {_pkt(until).strftime('%H:%M')} PKT"
+    whatsapp = _whatsapp_block(build_whatsapp_text(groups, since, until))
     e_site = html_lib.escape(site_url, quote=True)
     e_catalog = html_lib.escape(EMPOWER_CATALOG_URL, quote=True)
     test_note = ('<p style="margin: 6px 0 0 0; font-size: 12px; color: #f5a524;">Test summary sent from the tracker '
@@ -314,6 +400,7 @@ def build_digest_html(groups: Dict[str, List[Dict[str, Any]]], since: datetime, 
               {test_note}
             </td>
           </tr>
+          {whatsapp}
           {sections}
           <tr>
             <td style="padding: 22px 24px 24px 24px;">
