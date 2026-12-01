@@ -125,15 +125,22 @@ body {
 .forged-plate::before {
   content: "";
   position: absolute;
-  inset: 6px;
+  inset: 7px;
   pointer-events: none;
   z-index: 2;
   background-image:
-    radial-gradient(circle at 3px 3px, #85918b 0%, #3d4742 50%, #090d0b 92%, transparent 100%),
-    radial-gradient(circle at calc(100% - 3px) 3px, #85918b 0%, #3d4742 50%, #090d0b 92%, transparent 100%),
-    radial-gradient(circle at 3px calc(100% - 3px), #85918b 0%, #3d4742 50%, #090d0b 92%, transparent 100%),
-    radial-gradient(circle at calc(100% - 3px) calc(100% - 3px), #85918b 0%, #3d4742 50%, #090d0b 92%, transparent 100%);
+    radial-gradient(circle, #8a9690 0%, #3d4742 52%, #090d0b 84%, transparent 100%),
+    radial-gradient(circle, #8a9690 0%, #3d4742 52%, #090d0b 84%, transparent 100%),
+    radial-gradient(circle, #8a9690 0%, #3d4742 52%, #090d0b 84%, transparent 100%),
+    radial-gradient(circle, #8a9690 0%, #3d4742 52%, #090d0b 84%, transparent 100%);
+  background-size: 6px 6px;
+  background-position: top left, top right, bottom left, bottom right;
   background-repeat: no-repeat;
+}
+
+.forged-plate > * {
+  position: relative;
+  z-index: 3;
 }
 
 /* Layout Container */
