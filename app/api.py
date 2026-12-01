@@ -32,6 +32,7 @@ from app.database import (
     get_instructor_changes,
 )
 from app import persistence
+from app import digest
 from app.email_service import (
     is_email_configured,
     get_email_provider,
@@ -248,6 +249,27 @@ def download_removed_sections_csv(
             "Cache-Control": "no-cache"
         }
     )
+
+@router.get("/admin/digest")
+def admin_digest_status():
+    """Whether change summary emails are on, how often, and when the last one was sent."""
+    return digest.status()
+
+@router.post("/admin/digest/test")
+async def admin_digest_test(minutes: int = Query(60, ge=5, le=1440)):
+    """Send a test change summary covering the last N minutes to ADMIN_EMAIL right now."""
+    from datetime import datetime, timedelta, timezone
+    if not digest.is_enabled():
+        raise HTTPException(status_code=400, detail="Set ADMIN_EMAIL on Render to receive change summaries.")
+    until = datetime.now(timezone.utc)
+    ok, detail, counts = await digest.send_digest(until - timedelta(minutes=minutes), until, test=True)
+    return {
+        "success": ok,
+        "detail": detail,
+        "sent_to": digest.masked_admin_email(),
+        "minutes": minutes,
+        "counts": counts,
+    }
 
 @router.get("/instructor-changes")
 def list_instructor_changes(

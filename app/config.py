@@ -33,6 +33,11 @@ SNAPSHOT_INTERVAL_SECONDS = max(30, int(os.environ.get("SNAPSHOT_INTERVAL_SECOND
 # within this many minutes (stops repeat emails when a seat opens, fills and reopens).
 ALERT_COOLDOWN_MINUTES = max(0, int(os.environ.get("ALERT_COOLDOWN_MINUTES", "30") or 30))
 
+# Admin change summary: one email every ADMIN_DIGEST_MINUTES to ADMIN_EMAIL listing seats freed,
+# sections that became full, new / removed sections and instructor changes (only when something changed).
+ADMIN_EMAIL = (os.environ.get("ADMIN_EMAIL") or "").strip().strip("'\"")
+ADMIN_DIGEST_MINUTES = max(5, int(os.environ.get("ADMIN_DIGEST_MINUTES", "15") or 15))
+
 # Registration & Add/Drop Deadlines (PKT UTC+05:00) for Doomsday Clock
 _DEFAULT_DEADLINES = [
     {

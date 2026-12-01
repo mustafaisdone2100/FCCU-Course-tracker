@@ -2126,6 +2126,27 @@ async function updateEmailProviderBadge() {
   }
 }
 
+async function sendTestDigest() {
+  showToast("Sending a test summary of the last hour's changes...", "info");
+  try {
+    const res = await fetch("/api/admin/digest/test?minutes=60", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.detail || "Could not send the test summary.", "warning");
+      return;
+    }
+    if (data.success) {
+      const c = data.counts || {};
+      const total = (c.freed || 0) + (c.new || 0) + (c.removed || 0) + (c.instructors || 0) + (c.full || 0);
+      showToast(`Test summary sent to ${data.sent_to} (${total} change${total === 1 ? "" : "s"} in the last hour).`, "success");
+    } else {
+      showToast(`Summary email failed: ${data.detail}`, "warning");
+    }
+  } catch (e) {
+    showToast("Could not send the test summary.", "warning");
+  }
+}
+
 function renderSenderWarning(data) {
   const el = document.getElementById("email-sender-warning");
   if (!el) return;
@@ -2428,6 +2449,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   const testEmailMenuBtn = document.getElementById("test-email-menu-btn");
   if (testEmailMenuBtn) {
     testEmailMenuBtn.addEventListener("click", () => openManageSubscriptionsModal(true));
+  }
+
+  const digestTestMenuBtn = document.getElementById("digest-test-menu-btn");
+  if (digestTestMenuBtn) {
+    digestTestMenuBtn.addEventListener("click", () => {
+      closeCommandMenu();
+      sendTestDigest();
+    });
   }
 
   const removedCsvMenuBtn = document.getElementById("removed-csv-menu-btn");
