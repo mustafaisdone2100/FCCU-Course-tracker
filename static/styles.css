@@ -1912,6 +1912,169 @@ progress.seat-progress.fill-full::-moz-progress-bar {
   max-width: 560px;
 }
 
+.modal-wide {
+  max-width: 1100px;
+}
+
+/* Admin: All Alerts & Emails */
+.admin-tabs {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.admin-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.2rem;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.admin-summary strong {
+  color: var(--text-heading);
+  font-size: 1rem;
+}
+
+.admin-summary .is-ok strong { color: var(--status-open); }
+.admin-summary .is-failed strong { color: var(--status-full-text); }
+
+.admin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.6rem 0;
+}
+
+.admin-toolbar .input-text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.admin-toolbar .input-select {
+  flex: 0 1 auto;
+}
+
+.admin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.admin-table-wrap {
+  border: 1px solid var(--border-iron);
+  border-radius: 8px;
+  overflow: auto;
+  max-height: 60vh;
+}
+
+table.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+table.admin-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #101513;
+  text-align: left;
+  font-family: var(--font-display);
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-heading);
+  padding: 0.6rem 0.7rem;
+  border-bottom: 1px solid rgba(57, 255, 136, 0.28);
+  white-space: nowrap;
+}
+
+table.admin-table td {
+  padding: 0.55rem 0.7rem;
+  border-bottom: 1px solid var(--border-iron);
+  vertical-align: top;
+  color: var(--text-main);
+}
+
+table.admin-table tr.is-cancelled td {
+  opacity: 0.55;
+}
+
+.admin-email {
+  overflow-wrap: anywhere;
+  color: var(--text-heading);
+  min-width: 16rem;
+}
+
+.admin-muted {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.admin-error {
+  font-size: 0.7rem;
+  color: var(--status-full-text);
+  margin-top: 0.2rem;
+  overflow-wrap: anywhere;
+}
+
+.admin-empty {
+  text-align: center;
+  padding: 1.5rem !important;
+  color: var(--text-secondary);
+}
+
+.admin-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.admin-badge {
+  display: inline-block;
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-iron-bright);
+  color: var(--text-secondary);
+}
+
+.admin-badge.is-ok {
+  color: var(--status-open);
+  border-color: rgba(57, 255, 136, 0.45);
+  background: rgba(57, 255, 136, 0.1);
+}
+
+.admin-badge.is-failed {
+  color: var(--status-full-text);
+  border-color: rgba(194, 38, 58, 0.5);
+  background: rgba(194, 38, 58, 0.14);
+}
+
+@media (max-width: 760px) {
+  table.admin-table thead { display: none; }
+  table.admin-table, table.admin-table tbody, table.admin-table tr, table.admin-table td { display: block; width: 100%; }
+  table.admin-table tr { padding: 0.6rem 0.7rem; border-bottom: 1px solid var(--border-iron); }
+  table.admin-table td { border: 0; padding: 0.15rem 0; display: flex; gap: 0.5rem; }
+  table.admin-table td[data-label]::before {
+    content: attr(data-label);
+    flex: 0 0 6.2rem;
+    font-size: 0.66rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+    padding-top: 0.15rem;
+  }
+  table.admin-table td > * { min-width: 0; }
+  .admin-email { min-width: 0; }
+  .admin-actions { justify-content: flex-end; padding-top: 0.35rem !important; }
+}
+
 .modal-header {
   padding: 1rem 1.25rem;
   display: flex;

@@ -41,6 +41,10 @@ SNAPSHOT_INTERVAL_SECONDS = max(30, int(os.environ.get("SNAPSHOT_INTERVAL_SECOND
 # within this many minutes (stops repeat emails when a seat opens, fills and reopens).
 ALERT_COOLDOWN_MINUTES = max(0, int(os.environ.get("ALERT_COOLDOWN_MINUTES", "30") or 30))
 
+# Password for admin-only pages (the list of all students' alerts and the email log).
+# These views show student email addresses, so they stay locked until this is set on Render.
+ADMIN_PASSWORD = (os.environ.get("ADMIN_PASSWORD") or "").strip()
+
 # Admin change summary: one email every ADMIN_DIGEST_MINUTES to ADMIN_EMAIL listing seats freed,
 # sections that became full, new / removed sections and instructor changes (only when something changed).
 ADMIN_EMAIL = (os.environ.get("ADMIN_EMAIL") or "").strip().strip("'\"")
