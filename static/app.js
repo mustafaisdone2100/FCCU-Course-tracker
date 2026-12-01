@@ -1906,7 +1906,12 @@ async function updateEmailProviderBadge() {
   try {
     const res = await fetch("/api/email/status");
     const data = await res.json();
-    if (data.provider === "resend_api") {
+    renderSenderWarning(data);
+    if (data.provider === "resend_api" && data.uses_test_sender) {
+      badge.textContent = "Resend test sender (students blocked)";
+      badge.classList.add("is-blocked");
+      badge.title = data.hint || "";
+    } else if (data.provider === "resend_api") {
       badge.textContent = "Resend API (Ready)";
       badge.classList.add("is-ready");
       badge.title = "Emails send over HTTPS via Resend API.";
@@ -1929,6 +1934,64 @@ async function updateEmailProviderBadge() {
   }
 }
 
+function renderSenderWarning(data) {
+  const el = document.getElementById("email-sender-warning");
+  if (!el) return;
+  if (data && data.configured && data.can_reach_students === false && data.hint) {
+    el.textContent = `⚠️ ${data.hint}`;
+    el.classList.remove("is-hidden");
+  } else {
+    el.textContent = "";
+    el.classList.add("is-hidden");
+  }
+}
+
+function formatEmailLogTime(iso) {
+  try {
+    return new Date(iso).toLocaleString([], {
+      day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit",
+    });
+  } catch (e) {
+    return iso || "";
+  }
+}
+
+async function loadEmailLog() {
+  const listEl = document.getElementById("email-log-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<li class="email-log-empty">Loading...</li>`;
+  try {
+    const res = await fetch("/api/email/log?limit=30");
+    const data = await res.json();
+    const rows = data.log || [];
+    if (!rows.length) {
+      listEl.innerHTML = `<li class="email-log-empty">No emails sent yet.</li>`;
+      return;
+    }
+    const kindLabel = { alert: "Alert", welcome: "Welcome", test: "Test" };
+    listEl.innerHTML = rows.map((r) => {
+      const what = r.course_code
+        ? `${escapeHtml(r.course_code)}${r.section && r.section !== "ALL" ? " Sec " + escapeHtml(r.section) : ""}`
+        : "";
+      const statusText = r.success ? "Sent" : "Failed";
+      const detail = r.success ? "" : `<div class="email-log-detail">${escapeHtml(r.detail || "")}</div>`;
+      return `
+        <li class="email-log-item ${r.success ? "is-ok" : "is-failed"}">
+          <div class="email-log-row">
+            <span class="email-log-status">${statusText}</span>
+            <span class="email-log-kind">${escapeHtml(kindLabel[r.kind] || r.kind)}</span>
+            <span class="email-log-to">${escapeHtml(r.to_email)}</span>
+            <span class="email-log-what">${what}</span>
+            <span class="email-log-time mono-num">${escapeHtml(formatEmailLogTime(r.created_at))}</span>
+          </div>
+          ${detail}
+        </li>`;
+    }).join("");
+  } catch (e) {
+    listEl.innerHTML = `<li class="email-log-empty">Could not load the email log.</li>`;
+  }
+}
+
 function openManageSubscriptionsModal(focusTestEmail = false) {
   const emailInput = document.getElementById("manage-subs-email-input");
   const testInput = document.getElementById("test-email-input");
@@ -1941,6 +2004,7 @@ function openManageSubscriptionsModal(focusTestEmail = false) {
     testInput.value = savedEmail;
   }
   updateEmailProviderBadge();
+  loadEmailLog();
   openModal("manage-subs-modal");
 
   if (focusTestEmail && testInput) {
@@ -2061,6 +2125,7 @@ async function sendDirectTestEmail() {
     clearTimeout(timer);
     const data = await res.json();
     updateEmailProviderBadge();
+    loadEmailLog();
 
     if (statusEl) {
       statusEl.className = `test-email-status ${
@@ -2285,6 +2350,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const sendTestEmailBtn = document.getElementById("send-test-email-btn");
   if (sendTestEmailBtn) sendTestEmailBtn.addEventListener("click", sendDirectTestEmail);
+
+  const refreshEmailLogBtn = document.getElementById("refresh-email-log-btn");
+  if (refreshEmailLogBtn) refreshEmailLogBtn.addEventListener("click", loadEmailLog);
 
   // Close Modals on Overlay Click
   document.querySelectorAll(".modal-overlay").forEach((overlay) => {

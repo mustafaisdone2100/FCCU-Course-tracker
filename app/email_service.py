@@ -49,6 +49,73 @@ def get_email_provider() -> str:
     return "simulation"
 
 
+RESEND_TEST_DOMAIN = "resend.dev"
+
+
+def get_sender_status() -> dict:
+    """
+    Describe the From address and whether students can actually receive mail.
+
+    Resend's shared test sender (onboarding@resend.dev) only delivers to the Resend
+    account owner's own address; every other recipient (i.e. every student) is rejected.
+    """
+    provider = get_email_provider()
+    if provider == "resend_api":
+        from_email = (RESEND_FROM_EMAIL or "onboarding@resend.dev").strip()
+        uses_test_sender = from_email.lower().endswith("@" + RESEND_TEST_DOMAIN)
+        hint = (
+            "Using Resend's test sender (onboarding@resend.dev): emails only reach the address you "
+            "signed up to Resend with. Students will NOT receive alerts. Verify a domain in Resend "
+            "(Domains tab) and set RESEND_FROM_EMAIL on Render to an address on that domain, "
+            "e.g. alerts@yourdomain.com."
+            if uses_test_sender else ""
+        )
+        return {
+            "from_email": from_email,
+            "uses_test_sender": uses_test_sender,
+            "can_reach_students": not uses_test_sender,
+            "hint": hint,
+        }
+    if provider == "brevo_api":
+        from_email = (BREVO_SENDER_EMAIL or SMTP_USER or "").strip()
+        return {
+            "from_email": from_email,
+            "uses_test_sender": False,
+            "can_reach_students": bool(from_email),
+            "hint": "" if from_email else "Set BREVO_SENDER_EMAIL to a sender verified in Brevo.",
+        }
+    if provider == "gmail_smtp":
+        return {
+            "from_email": SMTP_USER,
+            "uses_test_sender": False,
+            "can_reach_students": not IS_RENDER,
+            "hint": "Render's free tier blocks Gmail SMTP. Use RESEND_API_KEY instead." if IS_RENDER else "",
+        }
+    return {
+        "from_email": "",
+        "uses_test_sender": False,
+        "can_reach_students": False,
+        "hint": "No email provider configured: alerts are only simulated in the server logs.",
+    }
+
+
+def log_sender_warning_on_startup() -> None:
+    status = get_sender_status()
+    if not status["can_reach_students"]:
+        logger.warning(f"EMAIL ALERTS WILL NOT REACH STUDENTS: {status['hint']}")
+    else:
+        logger.info(f"Email alerts will be sent from {status['from_email']} via {get_email_provider()}.")
+
+
+async def _record_send(**fields) -> None:
+    """Write to the email log without blocking the event loop (never raises)."""
+    try:
+        from app.database import log_email_send
+        await asyncio.to_thread(log_email_send, provider=get_email_provider(), **fields)
+    except Exception as e:
+        logger.warning(f"Could not record email send: {e}")
+
+
 def generate_unsubscribe_token(sub_id: int, email: str) -> str:
     """Create a URL-safe HMAC-SHA256 signed token for one-click unsubscribe."""
     email_clean = (email or "").strip().lower()
@@ -547,6 +614,8 @@ async def dispatch_email_alert(
     schedule: str = "",
     detected_at: Optional[str] = None,
     sub_id: Optional[int] = None,
+    uniqueness: Optional[str] = None,
+    kind: str = "alert",
 ) -> Tuple[bool, str]:
     """Dispatch an alert email to a subscriber via the best available provider."""
     is_seat_open = alert_type == "SEAT_OPENED"
@@ -572,7 +641,12 @@ async def dispatch_email_alert(
         unsubscribe_url=unsubscribe_url,
     )
 
-    return await _dispatch_via_provider(to_email, subject, html_content, unsubscribe_url)
+    ok, detail = await _dispatch_via_provider(to_email, subject, html_content, unsubscribe_url)
+    await _record_send(
+        kind=kind, to_email=to_email, success=ok, detail=detail, subscription_id=sub_id,
+        uniqueness=uniqueness, course_code=course_code, section=section, alert_type=alert_type,
+    )
+    return ok, detail
 
 
 async def send_welcome_email(
@@ -592,5 +666,9 @@ async def send_welcome_email(
         title=title,
         unsubscribe_url=unsubscribe_url,
     )
-    ok, _ = await _dispatch_via_provider(to_email, subject, html_content, unsubscribe_url)
+    ok, detail = await _dispatch_via_provider(to_email, subject, html_content, unsubscribe_url)
+    await _record_send(
+        kind="welcome", to_email=to_email, success=ok, detail=detail, subscription_id=sub_id,
+        course_code=course_code, section=section,
+    )
     return ok

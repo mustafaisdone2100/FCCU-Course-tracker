@@ -2169,6 +2169,84 @@ progress.seat-progress.fill-full::-moz-progress-bar {
 .test-email-status.is-warn { color: var(--status-low); }
 .test-email-status.is-error { color: var(--status-full-text); }
 
+.email-sender-warning {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--status-full-text);
+  background: rgba(194, 38, 58, 0.14);
+  border: 1px solid rgba(194, 38, 58, 0.45);
+  border-radius: 6px;
+  padding: 0.55rem 0.7rem;
+}
+
+/* Recent Emails Sent log */
+.email-log-box {
+  background: var(--bg-inset);
+  border: 1px solid var(--border-iron);
+  border-radius: 8px;
+  padding: 0.9rem;
+  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.email-log-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text-main);
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.email-log-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.email-log-item {
+  font-size: 0.76rem;
+  border-left: 3px solid var(--border-iron);
+  padding: 0.3rem 0.5rem;
+  background: rgba(154, 165, 160, 0.06);
+  border-radius: 4px;
+}
+
+.email-log-item.is-ok { border-left-color: var(--status-open); }
+.email-log-item.is-failed { border-left-color: var(--status-full-text); }
+
+.email-log-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.6rem;
+  color: var(--text-secondary);
+}
+
+.email-log-status { font-weight: 700; }
+.email-log-item.is-ok .email-log-status { color: var(--status-open); }
+.email-log-item.is-failed .email-log-status { color: var(--status-full-text); }
+.email-log-to { color: var(--text-main); overflow-wrap: anywhere; }
+.email-log-time { margin-left: auto; }
+
+.email-log-detail {
+  margin-top: 0.2rem;
+  color: var(--status-full-text);
+  overflow-wrap: anywhere;
+}
+
+.email-log-empty {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
 /* Empty & Loading States */
 .empty-state {
   text-align: center;
