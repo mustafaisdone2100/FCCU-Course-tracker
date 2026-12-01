@@ -7,7 +7,14 @@ from typing import Optional, Dict, Any
 from fastapi import APIRouter, Query, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from app.config import SUPPORTED_TERMS, DEFAULT_TERM, IS_RENDER
+from app.config import (
+    SUPPORTED_TERMS,
+    DEFAULT_TERM,
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    EMPOWER_CATALOG_URL,
+    REGISTRATION_DEADLINES,
+    IS_RENDER,
+)
 from app.database import (
     get_courses,
     get_stats,
@@ -38,6 +45,16 @@ def list_terms():
     return {
         "default": DEFAULT_TERM,
         "terms": SUPPORTED_TERMS
+    }
+
+@router.get("/config")
+def get_client_config():
+    """Return client configuration including registration deadlines and catalog URL."""
+    return {
+        "default_term": DEFAULT_TERM,
+        "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
+        "empower_catalog_url": EMPOWER_CATALOG_URL,
+        "deadlines": REGISTRATION_DEADLINES,
     }
 
 @router.get("/status")

@@ -1,6 +1,21 @@
 /**
- * FCCU Spring 2027 Course & Seat Tracker Frontend Application
+ * FCCU Seat Command — Spring 2027 Course & Seat Availability Frontend
  */
+
+const PREFS_STORAGE_KEY = "fccu_command_prefs_v1";
+const PAGE_SIZE = 50;
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+const CRITICAL_DEADLINE_MS = 72 * 60 * 60 * 1000;
+
+const DEFAULT_PREFS = {
+  viewMode: "table",
+  selectedDept: "ALL",
+  selectedStatus: "all",
+  selectedLevel: "ALL",
+  selectedDay: "ALL",
+  sortBy: "course_code",
+  searchQuery: "",
+};
 
 const state = {
   activeTerm: "2027SP",
@@ -10,25 +25,137 @@ const state = {
   stats: null,
   alerts: [],
   removedSections: [],
-  searchQuery: "",
-  selectedDept: "ALL",
-  selectedStatus: "all",
-  selectedLevel: "ALL",
-  selectedDay: "ALL",
-  sortBy: "course_code",
-  viewMode: "grid", // 'grid' or 'table'
+  deadlines: [],
+  empowerCatalogUrl: "https://mysis-fccollege.empower-xl.com/fusebox.cfm?fuseaction=CourseCatalog&rpt=1",
+  pollIntervalSeconds: 30,
+  searchQuery: DEFAULT_PREFS.searchQuery,
+  selectedDept: DEFAULT_PREFS.selectedDept,
+  selectedStatus: DEFAULT_PREFS.selectedStatus,
+  selectedLevel: DEFAULT_PREFS.selectedLevel,
+  selectedDay: DEFAULT_PREFS.selectedDay,
+  sortBy: DEFAULT_PREFS.sortBy,
+  viewMode: DEFAULT_PREFS.viewMode,
+  currentPage: 1,
   soundEnabled: localStorage.getItem("fccu_sound") !== "false",
-  desktopNotifications: Notification.permission === "granted",
+  desktopNotifications: typeof Notification !== "undefined" && Notification.permission === "granted",
   autoSyncEnabled: true,
   syncCountdown: 30,
-  syncTimer: null,
   countdownTimer: null,
+  doomsdayTimer: null,
   eventSource: null,
-  activeAlertBanner: null,
+  radarInitialized: false,
+  knownNewIds: new Set(),
+  knownBreachedIds: new Set(),
+  seenAlertKeys: new Set(),
 };
 
-// Web Audio API Chime Synthesizer
+let currentSubTarget = null;
 let audioCtx = null;
+
+// ==========================================
+// Security & Formatting Helpers
+// ==========================================
+
+function escapeHtml(value) {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/`/g, "&#96;");
+}
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return;
+
+    if (parsed.viewMode === "table" || parsed.viewMode === "grid") {
+      state.viewMode = parsed.viewMode;
+    }
+    if (typeof parsed.selectedDept === "string") {
+      state.selectedDept = parsed.selectedDept;
+    }
+    if (["all", "open", "low", "full", "new", "watched", "removed"].includes(parsed.selectedStatus)) {
+      state.selectedStatus = parsed.selectedStatus;
+    }
+    if (["ALL", "100", "200", "300", "400", "095"].includes(parsed.selectedLevel)) {
+      state.selectedLevel = parsed.selectedLevel;
+    }
+    if (["ALL", "M", "T", "W", "R", "F", "S"].includes(parsed.selectedDay)) {
+      state.selectedDay = parsed.selectedDay;
+    }
+    if (["course_code", "available_asc", "available_desc", "title", "dept"].includes(parsed.sortBy)) {
+      state.sortBy = parsed.sortBy;
+    }
+    if (typeof parsed.searchQuery === "string") {
+      state.searchQuery = parsed.searchQuery;
+    }
+  } catch (e) {
+    console.warn("Could not parse saved preferences:", e);
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({
+        viewMode: state.viewMode,
+        selectedDept: state.selectedDept,
+        selectedStatus: state.selectedStatus,
+        selectedLevel: state.selectedLevel,
+        selectedDay: state.selectedDay,
+        sortBy: state.sortBy,
+        searchQuery: state.searchQuery,
+      })
+    );
+  } catch (e) {
+    console.warn("Could not save preferences:", e);
+  }
+}
+
+function syncControlsWithState() {
+  const searchInput = document.getElementById("search-input");
+  if (searchInput) searchInput.value = state.searchQuery;
+
+  const sortSelect = document.getElementById("sort-select");
+  if (sortSelect) sortSelect.value = state.sortBy;
+
+  const deptSelect = document.getElementById("dept-select");
+  if (deptSelect && Array.from(deptSelect.options).some((o) => o.value === state.selectedDept)) {
+    deptSelect.value = state.selectedDept;
+  }
+
+  document.querySelectorAll(".chip[data-status]").forEach((chip) => {
+    chip.classList.toggle("active", chip.dataset.status === state.selectedStatus);
+  });
+  document.querySelectorAll(".chip[data-level]").forEach((chip) => {
+    chip.classList.toggle("active", chip.dataset.level === state.selectedLevel);
+  });
+  document.querySelectorAll(".chip[data-day]").forEach((chip) => {
+    chip.classList.toggle("active", chip.dataset.day === state.selectedDay);
+  });
+
+  const viewTableBtn = document.getElementById("view-table-btn");
+  const viewGridBtn = document.getElementById("view-grid-btn");
+  if (viewTableBtn && viewGridBtn) {
+    const isTable = state.viewMode === "table";
+    viewTableBtn.classList.toggle("active", isTable);
+    viewTableBtn.setAttribute("aria-pressed", String(isTable));
+    viewGridBtn.classList.toggle("active", !isTable);
+    viewGridBtn.setAttribute("aria-pressed", String(!isTable));
+  }
+}
+
+// ==========================================
+// Audio, Desktop Notifications & Screen Shake
+// ==========================================
+
 function playAlertChime() {
   if (!state.soundEnabled) return;
   try {
@@ -38,37 +165,45 @@ function playAlertChime() {
     if (audioCtx.state === "suspended") audioCtx.resume();
 
     const now = audioCtx.currentTime;
-    
-    // Tone 1: E5 (659.25 Hz)
+
     const osc1 = audioCtx.createOscillator();
     const gain1 = audioCtx.createGain();
     osc1.type = "sine";
     osc1.frequency.setValueAtTime(659.25, now);
-    gain1.gain.setValueAtTime(0.25, now);
+    gain1.gain.setValueAtTime(0.22, now);
     gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
     osc1.connect(gain1);
     gain1.connect(audioCtx.destination);
     osc1.start(now);
     osc1.stop(now + 0.35);
 
-    // Tone 2: A5 (880 Hz)
     const osc2 = audioCtx.createOscillator();
     const gain2 = audioCtx.createGain();
     osc2.type = "sine";
     osc2.frequency.setValueAtTime(880.0, now + 0.12);
-    gain2.gain.setValueAtTime(0.3, now + 0.12);
-    gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+    gain2.gain.setValueAtTime(0.26, now + 0.12);
+    gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
     osc2.connect(gain2);
     gain2.connect(audioCtx.destination);
     osc2.start(now + 0.12);
-    osc2.stop(now + 0.6);
-
+    osc2.stop(now + 0.55);
   } catch (e) {
-    console.warn("Could not play synthesized audio chime:", e);
+    console.warn("Could not play alert chime:", e);
   }
 }
 
-// Browser Desktop Notifications
+function triggerScreenShake() {
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return;
+  }
+  const workspace = document.getElementById("main-workspace");
+  if (!workspace) return;
+  workspace.classList.remove("is-shaking");
+  void workspace.offsetWidth;
+  workspace.classList.add("is-shaking");
+  setTimeout(() => workspace.classList.remove("is-shaking"), 420);
+}
+
 function requestDesktopNotification() {
   if (!("Notification" in window)) {
     showToast("Your browser does not support desktop notifications.", "warning");
@@ -78,8 +213,8 @@ function requestDesktopNotification() {
     state.desktopNotifications = perm === "granted";
     updateNotificationBtnUI();
     if (perm === "granted") {
-      showToast("🔔 Desktop notifications enabled!", "success");
-      sendNotification("FCCU Course Tracker", "You will be alerted when seats open up!");
+      showToast("Desktop notifications enabled.", "success");
+      sendNotification("FCCU Seat Command", "You will be alerted when seats open up.");
     } else {
       showToast("Desktop notifications were disabled or denied.", "warning");
     }
@@ -87,11 +222,11 @@ function requestDesktopNotification() {
 }
 
 function sendNotification(title, body) {
-  if (state.desktopNotifications && Notification.permission === "granted") {
+  if (state.desktopNotifications && typeof Notification !== "undefined" && Notification.permission === "granted") {
     try {
       new Notification(title, {
-        body: body,
-        icon: "/static/icon.png",
+        body,
+        icon: "/static/fccu-logo.png",
       });
     } catch (e) {
       console.warn("Desktop notification error:", e);
@@ -99,25 +234,149 @@ function sendNotification(title, body) {
   }
 }
 
-// Toast Notifications
 function showToast(message, type = "info") {
   const container = document.getElementById("toast-container");
   if (!container) return;
 
   const toast = document.createElement("div");
   toast.className = `toast toast-${type}`;
-  toast.innerHTML = `<span>${message}</span>`;
+  const span = document.createElement("span");
+  span.textContent = message;
+  toast.appendChild(span);
   container.appendChild(toast);
 
   setTimeout(() => {
-    toast.style.opacity = "0";
-    toast.style.transform = "translateX(20px)";
-    toast.style.transition = "all 0.3s ease";
-    setTimeout(() => toast.remove(), 300);
+    toast.classList.add("is-closing");
+    setTimeout(() => toast.remove(), 280);
   }, 4000);
 }
 
-// Server-Sent Events (SSE) for Real-Time Seat Alerts
+function updateSoundBtnUI() {
+  const btn = document.getElementById("sound-toggle-btn");
+  if (!btn) return;
+  btn.innerHTML = state.soundEnabled
+    ? `<span aria-hidden="true">🔊</span><span>Sound: On</span>`
+    : `<span aria-hidden="true">🔇</span><span>Sound: Muted</span>`;
+  btn.classList.toggle("is-active-setting", state.soundEnabled);
+}
+
+function updateNotificationBtnUI() {
+  const btn = document.getElementById("notify-toggle-btn");
+  if (!btn) return;
+  btn.innerHTML = state.desktopNotifications
+    ? `<span aria-hidden="true">🔔</span><span>Desktop Alerts: On</span>`
+    : `<span aria-hidden="true">🔕</span><span>Desktop Notifications</span>`;
+  btn.classList.toggle("is-active-setting", state.desktopNotifications);
+}
+
+function toggleSound() {
+  state.soundEnabled = !state.soundEnabled;
+  localStorage.setItem("fccu_sound", state.soundEnabled);
+  updateSoundBtnUI();
+  if (state.soundEnabled) playAlertChime();
+  showToast(state.soundEnabled ? "Audio chimes enabled" : "Audio chimes muted", "info");
+}
+
+// ==========================================
+// Live Status & Doomsday Clock
+// ==========================================
+
+function updateLiveLinkStatus(isActive, errorMsg = "") {
+  const pill = document.getElementById("live-indicator");
+  const textEl = document.getElementById("live-indicator-text");
+  if (!pill || !textEl) return;
+
+  if (isActive) {
+    pill.classList.remove("is-severed");
+    pill.classList.add("is-active");
+    textEl.textContent = "EMPOWER LINK ACTIVE";
+    pill.title = "Connected to Empower SIS monitor";
+  } else {
+    pill.classList.remove("is-active");
+    pill.classList.add("is-severed");
+    textEl.textContent = "LINK SEVERED";
+    pill.title = errorMsg ? `Sync issue: ${errorMsg}` : "Empower SIS sync failed";
+  }
+}
+
+async function loadConfig() {
+  try {
+    const res = await fetch("/api/config");
+    const data = await res.json();
+    if (Array.isArray(data.deadlines)) {
+      state.deadlines = data.deadlines;
+    }
+    if (data.empower_catalog_url) {
+      state.empowerCatalogUrl = data.empower_catalog_url;
+      const linkEl = document.getElementById("empower-catalog-link");
+      if (linkEl) linkEl.href = data.empower_catalog_url;
+    }
+    if (data.poll_interval_seconds) {
+      state.pollIntervalSeconds = data.poll_interval_seconds;
+    }
+  } catch (e) {
+    console.error("Failed to load config:", e);
+  } finally {
+    startDoomsdayClock();
+  }
+}
+
+function updateDoomsdayClock() {
+  const bar = document.getElementById("doomsday-clock-bar");
+  const labelEl = document.getElementById("doomsday-label");
+  const sublabelEl = document.getElementById("doomsday-sublabel");
+  const dEl = document.getElementById("dc-days");
+  const hEl = document.getElementById("dc-hours");
+  const mEl = document.getElementById("dc-mins");
+  const sEl = document.getElementById("dc-secs");
+  if (!bar || !labelEl || !dEl || !hEl || !mEl || !sEl) return;
+
+  const now = Date.now();
+  const nextDeadline = state.deadlines.find((d) => {
+    const ts = Date.parse(d.target_iso);
+    return Number.isFinite(ts) && ts > now;
+  });
+
+  if (!nextDeadline) {
+    labelEl.textContent = state.deadlines.length ? "ADD-DROP CLOSED" : "DEADLINE UNAVAILABLE";
+    if (sublabelEl) sublabelEl.textContent = state.deadlines.length ? "All registration deadlines have passed." : "";
+    dEl.textContent = "00";
+    hEl.textContent = "00";
+    mEl.textContent = "00";
+    sEl.textContent = "00";
+    bar.classList.remove("is-critical");
+    return;
+  }
+
+  const targetMs = Date.parse(nextDeadline.target_iso);
+  const remaining = Math.max(0, targetMs - now);
+
+  const days = Math.floor(remaining / (1000 * 60 * 60 * 24));
+  const hours = Math.floor((remaining / (1000 * 60 * 60)) % 24);
+  const mins = Math.floor((remaining / (1000 * 60)) % 60);
+  const secs = Math.floor((remaining / 1000) % 60);
+
+  labelEl.textContent = nextDeadline.label || "NEXT DEADLINE";
+  if (sublabelEl) sublabelEl.textContent = nextDeadline.sublabel || "";
+
+  dEl.textContent = String(days).padStart(2, "0");
+  hEl.textContent = String(hours).padStart(2, "0");
+  mEl.textContent = String(mins).padStart(2, "0");
+  sEl.textContent = String(secs).padStart(2, "0");
+
+  bar.classList.toggle("is-critical", remaining > 0 && remaining < CRITICAL_DEADLINE_MS);
+}
+
+function startDoomsdayClock() {
+  if (state.doomsdayTimer) clearInterval(state.doomsdayTimer);
+  updateDoomsdayClock();
+  state.doomsdayTimer = setInterval(updateDoomsdayClock, 1000);
+}
+
+// ==========================================
+// Server-Sent Events (SSE) & Real-Time Alerts
+// ==========================================
+
 function setupEventStream() {
   if (state.eventSource) {
     state.eventSource.close();
@@ -132,35 +391,43 @@ function setupEventStream() {
         handleIncomingSeatAlert(payload.data);
       } else if (payload.type === "sync_completed") {
         handleSyncCompleted(payload.data);
+      } else if (payload.type === "sync_failed") {
+        updateLiveLinkStatus(false, payload.data && payload.data.error);
       }
     } catch (e) {
       console.error("SSE parse error:", e);
     }
   };
 
-  state.eventSource.onerror = (err) => {
-    console.warn("SSE connection interrupted, retrying in 5s...");
+  state.eventSource.onerror = () => {
+    console.warn("SSE connection interrupted, waiting for automatic reconnect...");
   };
 }
 
 function handleIncomingSeatAlert(alertData) {
+  if (!alertData) return;
+  const alertKey = `${alertData.uniqueness || ""}_${alertData.alert_type || ""}_${alertData.created_at || ""}_${alertData.new_available || ""}`;
+  if (state.seenAlertKeys.has(alertKey)) return;
+  state.seenAlertKeys.add(alertKey);
+  if (state.seenAlertKeys.size > 200) {
+    const first = state.seenAlertKeys.values().next().value;
+    state.seenAlertKeys.delete(first);
+  }
+
   playAlertChime();
+  triggerScreenShake();
+
   const isNewSec = alertData.alert_type === "NEW_SECTION";
-  const notifTitle = isNewSec ? "🆕 FCCU New Section Added!" : "🎉 FCCU Seat Opened!";
+  const notifTitle = isNewSec ? "New Section Detected — FCCU" : "Seat Opened — FCCU";
   sendNotification(notifTitle, alertData.message);
 
-  // Add to alert list
   state.alerts.unshift(alertData);
   updateAlertBadge();
-
-  // Show top alert banner
   displayTopAlertBanner(alertData);
 
-  // If new section, reload course catalog so it renders immediately
   if (isNewSec) {
     loadCourses(false);
   } else {
-    // Update in-memory course seat count
     const match = state.courses.find((c) => c.uniqueness === alertData.uniqueness);
     if (match) {
       match.available = alertData.new_available;
@@ -169,13 +436,12 @@ function handleIncomingSeatAlert(alertData) {
       match.is_full = alertData.new_available <= 0;
       match.seat_status = alertData.new_available <= 0 ? "full" : (alertData.new_available <= 3 ? "low" : "open");
       renderCourses();
+      renderTopRadarFeed();
     } else {
       loadCourses(false);
     }
   }
 
-  // Refresh top radar and stats
-  renderTopRadarFeed();
   loadStats();
 }
 
@@ -184,26 +450,21 @@ function displayTopAlertBanner(alertData) {
   if (!bannerContainer) return;
 
   const isNewSec = alertData.alert_type === "NEW_SECTION";
-  const icon = isNewSec ? "🆕" : "🎉";
-  const bgStyle = isNewSec
-    ? "background: linear-gradient(90deg, rgba(6, 182, 212, 0.25), rgba(99, 102, 241, 0.25)); border-color: rgba(34, 211, 238, 0.5);"
-    : "background: linear-gradient(90deg, rgba(245, 158, 11, 0.2), rgba(16, 185, 129, 0.2)); border-color: rgba(245, 158, 11, 0.4);";
-  const textColor = isNewSec ? "#cffafe" : "#fef3c7";
+  const icon = isNewSec ? "🆕" : "⚡";
+  const timeText = new Date(alertData.created_at || Date.now()).toLocaleTimeString();
 
   bannerContainer.innerHTML = `
-    <div class="alert-banner" style="${bgStyle}">
-      <div class="alert-banner-content" style="color: ${textColor};">
-        <span style="font-size: 1.3rem;">${icon}</span>
+    <div class="alert-banner ${isNewSec ? "banner-new-section" : ""}" role="alert">
+      <div class="alert-banner-content">
+        <span class="alert-banner-icon" aria-hidden="true">${icon}</span>
         <div>
-          <div>${alertData.message}</div>
-          <div style="font-size: 0.75rem; color: #94a3b8; font-weight: normal;">
-            ${new Date(alertData.created_at || Date.now()).toLocaleTimeString()} &bull; Empower SIS Live Alert
-          </div>
+          <div>${escapeHtml(alertData.message)}</div>
+          <div class="alert-banner-time">${escapeHtml(timeText)} &bull; Empower SIS Live Alert</div>
         </div>
       </div>
-      <div style="display: flex; gap: 0.5rem;">
-        <button class="btn btn-amber btn-sm" onclick="filterToCourse('${alertData.course_code}')">View Course</button>
-        <button class="btn btn-secondary btn-sm" onclick="dismissBanner()">Dismiss</button>
+      <div class="alert-banner-actions">
+        <button type="button" class="btn btn-emerald btn-sm" data-action="filter-course" data-code="${escapeHtml(alertData.course_code)}">View Course</button>
+        <button type="button" class="btn btn-iron btn-sm" data-action="dismiss-banner">Dismiss</button>
       </div>
     </div>
   `;
@@ -214,71 +475,48 @@ function dismissBanner() {
   if (bannerContainer) bannerContainer.innerHTML = "";
 }
 
-function filterToCourse(code) {
-  state.searchQuery = code;
-  const searchInput = document.getElementById("search-input");
-  if (searchInput) searchInput.value = code;
-  state.selectedStatus = "all";
-  document.querySelectorAll(".chip[data-status]").forEach(c => c.classList.toggle("active", c.dataset.status === "all"));
-  renderCourses();
-  dismissBanner();
-
-  const el = document.getElementById("courses-container");
-  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-function filterToStatus(status) {
-  document.querySelectorAll(".chip[data-status]").forEach(c => c.classList.remove("active"));
-  const chip = document.querySelector(`.chip[data-status='${status}']`);
-  if (chip) chip.classList.add("active");
-  state.selectedStatus = status;
-  renderCourses();
-
-  const el = document.getElementById("courses-container");
-  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-function copyCourseCode(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      showToast(`📋 Copied "${text}" for Empower SIS!`, "success");
-    }).catch(() => {
-      fallbackCopy(text);
-    });
-  } else {
-    fallbackCopy(text);
-  }
-}
-
-function fallbackCopy(text) {
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand("copy");
-    showToast(`📋 Copied "${text}" for Empower SIS!`, "success");
-  } catch (e) {
-    showToast(`Code: ${text}`, "info");
-  }
-  document.body.removeChild(ta);
-}
-
 function handleSyncCompleted(syncData) {
-  document.getElementById("last-sync-time").textContent = new Date(syncData.last_sync).toLocaleTimeString();
+  updateLiveLinkStatus(true);
+  const timeEl = document.getElementById("last-sync-time");
+  if (timeEl && syncData.last_sync) {
+    timeEl.textContent = new Date(syncData.last_sync).toLocaleTimeString();
+  }
   if (syncData.stats) {
     state.stats = syncData.stats;
     renderStats();
   }
+  if (syncData.changes_count > 0) {
+    loadCourses(false);
+    loadRemovedSections();
+  }
 }
 
-// Data Fetching
+// ==========================================
+// API Data Loading
+// ==========================================
+
+async function loadStatus() {
+  try {
+    const res = await fetch("/api/status");
+    const data = await res.json();
+    const timeEl = document.getElementById("last-sync-time");
+    if (timeEl) {
+      timeEl.textContent = data.last_sync_time
+        ? new Date(data.last_sync_time).toLocaleTimeString()
+        : "Pending first sync";
+    }
+    updateLiveLinkStatus(!data.last_sync_error, data.last_sync_error || "");
+  } catch (e) {
+    updateLiveLinkStatus(false, "Cannot reach backend server");
+  }
+}
+
 async function loadTerms() {
   try {
     const res = await fetch("/api/terms");
     const data = await res.json();
-    state.terms = data.terms;
-    state.activeTerm = data.default;
+    state.terms = data.terms || [];
+    state.activeTerm = data.default || "2027SP";
     renderTermSelector();
   } catch (e) {
     console.error("Failed to load terms:", e);
@@ -289,7 +527,7 @@ async function loadDepartments() {
   try {
     const res = await fetch(`/api/departments?term=${encodeURIComponent(state.activeTerm)}`);
     const data = await res.json();
-    state.departments = data.departments;
+    state.departments = data.departments || [];
     renderDepartmentFilter();
   } catch (e) {
     console.error("Failed to load departments:", e);
@@ -311,7 +549,7 @@ async function loadAlerts() {
   try {
     const res = await fetch(`/api/alerts?term=${encodeURIComponent(state.activeTerm)}&limit=50`);
     const data = await res.json();
-    state.alerts = data.alerts;
+    state.alerts = data.alerts || [];
     updateAlertBadge();
   } catch (e) {
     console.error("Failed to load alerts:", e);
@@ -324,11 +562,6 @@ async function loadRemovedSections() {
     const data = await res.json();
     state.removedSections = data.removed_sections || [];
     const count = state.removedSections.length;
-    const badge = document.getElementById("removed-badge");
-    if (badge) {
-      badge.textContent = count;
-      badge.style.display = count > 0 ? "inline-block" : "none";
-    }
     const chipCount = document.getElementById("chip-removed-count");
     if (chipCount) chipCount.textContent = count;
     const statRem = document.getElementById("stat-removed-sections");
@@ -339,54 +572,83 @@ async function loadRemovedSections() {
 }
 
 async function loadCourses(showSpinner = true) {
-  if (showSpinner) {
-    document.getElementById("courses-loading").style.display = "block";
-    document.getElementById("courses-container").style.display = "none";
+  const loadingEl = document.getElementById("courses-loading");
+  const containerEl = document.getElementById("courses-container");
+
+  if (showSpinner && loadingEl && containerEl) {
+    loadingEl.classList.remove("is-hidden");
+    containerEl.classList.add("is-hidden");
   }
 
   try {
     const res = await fetch(`/api/courses?term=${encodeURIComponent(state.activeTerm)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.courses = data.courses || [];
     renderCourses();
     renderTopRadarFeed();
+    state.radarInitialized = true;
   } catch (e) {
     console.error("Failed to load courses:", e);
+    updateLiveLinkStatus(false, "Failed to fetch courses");
     showToast("Failed to fetch course data from server.", "warning");
   } finally {
-    document.getElementById("courses-loading").style.display = "none";
-    document.getElementById("courses-container").style.display = "block";
+    if (loadingEl) loadingEl.classList.add("is-hidden");
+    if (containerEl) containerEl.classList.remove("is-hidden");
   }
+}
+
+async function loadAllData() {
+  await Promise.all([
+    loadCourses(true),
+    loadStats(),
+    loadDepartments(),
+    loadAlerts(),
+    loadRemovedSections(),
+    loadStatus(),
+  ]);
+  resetCountdown();
 }
 
 async function refreshFromEmpower() {
   const syncBtn = document.getElementById("sync-now-btn");
-  const origText = syncBtn.innerHTML;
-  syncBtn.innerHTML = `<span>🔄</span> Syncing...`;
+  if (!syncBtn) return;
+  const origHtml = syncBtn.innerHTML;
+  syncBtn.innerHTML = `<span aria-hidden="true">↻</span><span>Syncing...</span>`;
   syncBtn.disabled = true;
 
   try {
     const res = await fetch(`/api/refresh?term=${encodeURIComponent(state.activeTerm)}`, { method: "POST" });
     const data = await res.json();
     if (data.success) {
-      showToast(`✅ Synced with Empower! ${data.courses_count} courses updated.`, "success");
+      updateLiveLinkStatus(true);
+      const timeEl = document.getElementById("last-sync-time");
+      if (timeEl && data.last_sync) {
+        timeEl.textContent = new Date(data.last_sync).toLocaleTimeString();
+      }
+      showToast(`Synced with Empower (${data.courses_count} sections).`, "success");
       await Promise.all([loadCourses(false), loadStats(), loadDepartments(), loadRemovedSections()]);
       resetCountdown();
+    } else if (data.status === "already_refreshing") {
+      showToast("Sync already in progress.", "info");
     } else {
-      showToast(`Sync warning: ${data.message || data.error}`, "warning");
+      updateLiveLinkStatus(false, data.error || data.message || "Sync failed");
+      showToast(`Sync failed: ${data.message || data.error}`, "warning");
     }
   } catch (e) {
-    showToast("Sync request failed. Empower might be slow or busy.", "warning");
+    updateLiveLinkStatus(false, "Sync request failed");
+    showToast("Sync request failed. Empower may be slow or unreachable.", "warning");
   } finally {
-    syncBtn.innerHTML = origText;
+    syncBtn.innerHTML = origHtml;
     syncBtn.disabled = false;
   }
 }
 
-// Watchlist Toggle
-async function toggleWatchlist(uniqueness, event) {
-  if (event) event.stopPropagation();
+// ==========================================
+// Actions: Watchlist, Copy, Simulate
+// ==========================================
 
+async function toggleWatchlist(uniqueness) {
   try {
     const res = await fetch("/api/watchlist/toggle", {
       method: "POST",
@@ -394,24 +656,22 @@ async function toggleWatchlist(uniqueness, event) {
       body: JSON.stringify({ uniqueness, term: state.activeTerm }),
     });
     const data = await res.json();
-    
-    // Update local state
+
     const c = state.courses.find((item) => item.uniqueness === uniqueness);
     if (c) {
       c.is_watched = data.is_watched;
       renderCourses();
     }
     loadStats();
-    showToast(data.is_watched ? "⭐ Added to course watchlist!" : "Removed from watchlist", "info");
+    showToast(data.is_watched ? "Added to watchlist." : "Removed from watchlist.", "info");
   } catch (e) {
-    showToast("Failed to update watchlist", "warning");
+    showToast("Failed to update watchlist.", "warning");
   }
 }
 
-// Simulation Feature (Test Alert: seat_opened or new_section)
 async function triggerTestAlert(type = "seat_opened") {
   const isSection = type === "new_section";
-  showToast(isSection ? "🆕 Simulating new section creation on Empower..." : "🧪 Simulating seat opening on Empower...", "info");
+  showToast(isSection ? "Simulating new section detection..." : "Simulating seat opening alert...", "info");
   try {
     const res = await fetch("/api/simulate", {
       method: "POST",
@@ -421,53 +681,75 @@ async function triggerTestAlert(type = "seat_opened") {
     const data = await res.json();
     if (data.success && data.alert) {
       handleIncomingSeatAlert(data.alert);
-      showToast(isSection ? "New section alert triggered! Check banner & sound." : "Seat alert triggered! Check banner & sound.", "success");
-      await Promise.all([loadCourses(false), loadStats()]);
     }
   } catch (e) {
-    showToast("Failed to trigger test alert", "warning");
+    showToast("Failed to trigger test alert.", "warning");
   }
 }
 
 async function triggerTestSeatDrop(seats = 1) {
-  showToast(`🧪 Simulating student drop (${seats} seat${seats > 1 ? "s" : ""} appeared)...`, "info");
+  showToast(`Simulating ${seats} seat drop on Empower...`, "info");
   try {
     const res = await fetch("/api/simulate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ term: state.activeTerm, type: "seat_opened", seats: seats })
+      body: JSON.stringify({ term: state.activeTerm, type: "seat_opened", seats }),
     });
     const data = await res.json();
     if (data.success && data.alert) {
       handleIncomingSeatAlert(data.alert);
-      showToast(`🎉 ${data.alert.course_code} (Sec ${data.alert.section}) now has ${data.alert.new_available} seat! Appeared on top radar!`, "success");
-      await Promise.all([loadCourses(false), loadStats()]);
     }
   } catch (e) {
-    showToast("Failed to simulate seat drop", "warning");
+    showToast("Failed to simulate seat drop.", "warning");
   }
 }
 
 async function triggerTestSeatFill(uniqueness) {
-  showToast("Simulating seat filled / registered...", "info");
+  showToast("Marking simulated seat as filled...", "info");
   try {
     const res = await fetch("/api/simulate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ term: state.activeTerm, type: "seat_filled", uniqueness: uniqueness })
+      body: JSON.stringify({ term: state.activeTerm, type: "seat_filled", uniqueness }),
     });
     const data = await res.json();
     if (data.success && data.alert) {
       handleIncomingSeatAlert(data.alert);
-      showToast(`🔴 Seat filled! Removed from appeared list.`, "info");
-      await Promise.all([loadCourses(false), loadStats()]);
     }
   } catch (e) {
-    showToast("Failed to simulate seat fill", "warning");
+    showToast("Failed to mark seat as filled.", "warning");
   }
 }
 
-// Top Live Radar Rendering: New Sections (Left) & Seats Just Appeared 1-2 Seats (Right)
+function copyCourseCode(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => showToast(`Copied "${text}" for Empower SIS.`, "success"))
+      .catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+}
+
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    showToast(`Copied "${text}" for Empower SIS.`, "success");
+  } catch (e) {
+    showToast(`Course code: ${text}`, "info");
+  }
+  document.body.removeChild(ta);
+}
+
+// ==========================================
+// Radar Rendering (NEW SECTIONS DETECTED & SEATS BREACHED)
+// ==========================================
+
 function renderTopRadarFeed() {
   const newSecList = document.getElementById("top-new-sections-list");
   const newBadge = document.getElementById("top-new-sections-badge");
@@ -476,185 +758,231 @@ function renderTopRadarFeed() {
 
   if (!newSecList || !appearedList) return;
 
-  // 1. LEFT PANEL: New Sections Added (Active for max 3 days, ordered by most recent)
-  const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
   const now = Date.now();
   const newSections = state.courses
-    .filter(c => {
+    .filter((c) => {
       if (!c.is_new) return false;
       if (c.first_seen_at) {
         const age = now - new Date(c.first_seen_at).getTime();
-        if (age > THREE_DAYS_MS) return false; // Expire after 3 days
+        if (age > THREE_DAYS_MS) return false;
       }
       return true;
     })
     .sort((a, b) => {
       const timeA = new Date(a.first_seen_at || a.last_updated_at || 0).getTime();
       const timeB = new Date(b.first_seen_at || b.last_updated_at || 0).getTime();
-      return timeB - timeA; // Most recent first
+      return timeB - timeA;
     });
 
   if (newBadge) newBadge.textContent = newSections.length;
 
+  const currentNewIds = new Set(newSections.map((c) => c.uniqueness));
   if (newSections.length === 0) {
     newSecList.innerHTML = `
       <div class="radar-empty-state">
-        <div style="font-size: 1.5rem; margin-bottom: 0.25rem;">🆕</div>
-        <div style="color: #67e8f9; font-weight: 600; font-size: 0.85rem;">No New Sections Added Yet</div>
-        <div style="color: #94a3b8; font-size: 0.72rem; margin-top: 0.2rem;">
-          When departments open new sections during registration or Add/Drop, they will automatically appear here!
+        <div class="radar-empty-title">No New Sections Detected</div>
+        <div class="radar-empty-desc">
+          When departments open new sections during registration or Add/Drop, they appear here for up to 3 days.
         </div>
       </div>
     `;
   } else {
-    // Show top 8 new sections in scrollable panel
     const displayNew = newSections.slice(0, 8);
-    newSecList.innerHTML = displayNew.map(c => {
-      let timeBadge = "";
-      if (c.first_seen_at || c.last_updated_at) {
-        const diffMs = Math.max(0, now - new Date(c.first_seen_at || c.last_updated_at).getTime());
-        const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
-        if (diffHours < 1) timeBadge = `<span style="font-size: 0.65rem; color: #a5f3fc; background: rgba(6, 182, 212, 0.2); border: 1px solid rgba(6, 182, 212, 0.35); padding: 1px 6px; border-radius: 4px;">Just now</span>`;
-        else if (diffHours < 24) timeBadge = `<span style="font-size: 0.65rem; color: #a5f3fc; background: rgba(6, 182, 212, 0.2); border: 1px solid rgba(6, 182, 212, 0.35); padding: 1px 6px; border-radius: 4px;">${diffHours}h ago</span>`;
-        else timeBadge = `<span style="font-size: 0.65rem; color: #a5f3fc; background: rgba(6, 182, 212, 0.2); border: 1px solid rgba(6, 182, 212, 0.35); padding: 1px 6px; border-radius: 4px;">${Math.floor(diffHours / 24)}d ago</span>`;
-      }
+    newSecList.innerHTML = displayNew
+      .map((c) => {
+        const isFreshArrival = state.radarInitialized && !state.knownNewIds.has(c.uniqueness);
+        let timeBadge = "";
+        if (c.first_seen_at || c.last_updated_at) {
+          const diffMs = Math.max(0, now - new Date(c.first_seen_at || c.last_updated_at).getTime());
+          const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+          const timeLabel = diffHours < 1 ? "Just now" : diffHours < 24 ? `${diffHours}h ago` : `${Math.floor(diffHours / 24)}d ago`;
+          timeBadge = `<span class="badge-time-pill">${escapeHtml(timeLabel)}</span>`;
+        }
 
-      return `
-      <div class="radar-item-card radar-item-new" id="top-new-${c.uniqueness}">
-        <div class="radar-item-header">
-          <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
-            <strong style="color: #67e8f9; font-size: 0.9rem;">${c.course_code}</strong>
-            <span class="section-badge" style="background: rgba(6, 182, 212, 0.2); color: #67e8f9; padding: 1px 6px; font-size: 0.7rem;">Sec ${c.section}</span>
-            <span class="badge-new-pill">🆕 NEW</span>
-            ${timeBadge}
-          </div>
-          <span style="font-size: 0.72rem; color: #34d399; font-weight: 600;">
-            🟢 ${c.available}/${c.capacity} Available
-          </span>
-        </div>
-        <div class="radar-item-title">${c.title}</div>
-        <div class="radar-item-meta">
-          <span>👤 ${c.instructor || "TBA"}</span>
-          <span>📍 ${c.classroom || "TBA"}</span>
-          <span>📅 ${c.schedule_raw || "TBA"}</span>
-        </div>
-        <div class="radar-item-actions">
-          <button class="btn btn-secondary btn-xs" onclick="copyCourseCode('${c.course_code} ${c.section}')" title="Copy course code for Empower SIS">
-            📋 Copy Code
-          </button>
-          <div style="display: flex; gap: 0.35rem;">
-            <button class="btn btn-notify-sm" onclick="openNotifyModal('${c.course_code}', '${c.section}', '${c.uniqueness}', '${(c.title || '').replace(/'/g, "\\'")}')" style="font-size: 0.68rem; padding: 0.2rem 0.5rem;">
-              🔔 Alert
-            </button>
-            <button class="btn btn-secondary btn-xs" onclick="filterToCourse('${c.course_code}')">
-              View &rarr;
-            </button>
-          </div>
-        </div>
-      </div>
-      `;
-    }).join("");
+        return `
+          <article class="radar-item-card radar-item-new ${isFreshArrival ? "radar-item-enter" : ""}">
+            <div class="radar-item-header">
+              <div class="radar-item-code-group">
+                <strong class="radar-course-code">${escapeHtml(c.course_code)}</strong>
+                <span class="section-badge">Sec ${escapeHtml(c.section)}</span>
+                <span class="badge-new-pill">NEW</span>
+                ${timeBadge}
+              </div>
+              <span class="avail-chip-open">${c.available}/${c.capacity} Available</span>
+            </div>
+            <div class="radar-item-title">${escapeHtml(c.title)}</div>
+            <div class="radar-item-meta">
+              <span>Instructor: ${escapeHtml(c.instructor || "TBA")}</span>
+              <span>Room: ${escapeHtml(c.classroom || "TBA")}</span>
+              <span>Schedule: ${escapeHtml(c.schedule_raw || "TBA")}</span>
+            </div>
+            <div class="radar-item-actions">
+              <button
+                type="button"
+                class="btn btn-iron btn-xs"
+                data-action="copy-code"
+                data-copy="${escapeHtml(`${c.course_code} ${c.section}`)}"
+                title="Copy course code for Empower SIS"
+              >
+                📋 Copy Code
+              </button>
+              <div class="radar-btn-row">
+                <button
+                  type="button"
+                  class="btn-notify-sm"
+                  data-action="open-subscribe"
+                  data-uniqueness="${escapeHtml(c.uniqueness)}"
+                  data-code="${escapeHtml(c.course_code)}"
+                  data-section="${escapeHtml(c.section)}"
+                  data-title="${escapeHtml(c.title)}"
+                >
+                  🔔 Subscribe
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-iron btn-xs"
+                  data-action="filter-course"
+                  data-code="${escapeHtml(c.course_code)}"
+                >
+                  View &rarr;
+                </button>
+              </div>
+            </div>
+          </article>
+        `;
+      })
+      .join("");
 
     if (newSections.length > 8) {
       newSecList.innerHTML += `
-        <div style="text-align: center; padding: 0.35rem 0;">
-          <button class="btn btn-secondary btn-xs" onclick="filterToStatus('new')" style="color: #67e8f9; border-color: rgba(6, 182, 212, 0.4);">
+        <div class="radar-more-wrap">
+          <button type="button" class="btn btn-iron btn-xs" data-action="filter-status" data-status="new">
             View all ${newSections.length} new sections &rarr;
           </button>
         </div>
       `;
     }
   }
+  state.knownNewIds = currentNewIds;
 
-  // 2. RIGHT PANEL: Seats Appeared! (1-2 Seats Left)
-  // Filters courses with 1 or 2 seats available (drops / opened seats). Stays until filled!
+  // RIGHT PANEL: SEATS BREACHED (1-2 Seats Available)
   const appearedCourses = state.courses
-    .filter(c => c.available > 0 && c.available <= 2)
+    .filter((c) => c.available > 0 && c.available <= 2)
     .sort((a, b) => a.available - b.available || a.course_code.localeCompare(b.course_code));
 
   if (appearedBadge) appearedBadge.textContent = appearedCourses.length;
 
+  const currentBreachedIds = new Set(appearedCourses.map((c) => c.uniqueness));
   if (appearedCourses.length === 0) {
     appearedList.innerHTML = `
       <div class="radar-empty-state">
-        <div style="font-size: 1.6rem; margin-bottom: 0.25rem;">🎯</div>
-        <div style="color: #fde047; font-weight: 700; font-size: 0.875rem;">Live Seat Drop Radar Active</div>
-        <div style="color: #94a3b8; font-size: 0.72rem; margin: 0.25rem 0 0.65rem 0; max-width: 380px;">
-          Empower is being monitored 24/7. When a student drops a course (e.g. Mass Comm, Arts, Business) and 1–2 seats appear, it will instantly show up here until filled!
-        </div>
-        <div style="display: flex; gap: 0.4rem; justify-content: center; flex-wrap: wrap;">
-          <button class="btn btn-secondary btn-sm" onclick="triggerTestSeatDrop(1)" style="border-color: rgba(245, 158, 11, 0.45); color: #fde047; font-size: 0.72rem;">
-            🧪 Test Drop (1 Seat)
-          </button>
-          <button class="btn btn-secondary btn-sm" onclick="triggerTestSeatDrop(2)" style="border-color: rgba(245, 158, 11, 0.45); color: #fde047; font-size: 0.72rem;">
-            🧪 Test Drop (2 Seats)
-          </button>
+        <div class="radar-empty-title">Radar Scanning Active</div>
+        <div class="radar-empty-desc">
+          Monitoring Empower every ${state.pollIntervalSeconds}s. Sections with 1–2 seats open appear here automatically until filled.
         </div>
       </div>
     `;
   } else {
-    appearedList.innerHTML = appearedCourses.map(c => {
-      const isOne = c.available === 1;
-      const urgencyBadge = isOne
-        ? `<span class="badge-urgent-pulse">🔥 ONLY 1 SEAT LEFT!</span>`
-        : `<span class="badge-urgent-pulse-amber">⚡ ONLY 2 SEATS LEFT!</span>`;
+    appearedList.innerHTML = appearedCourses
+      .map((c) => {
+        const isFreshArrival = state.radarInitialized && !state.knownBreachedIds.has(c.uniqueness);
+        const urgencyBadge =
+          c.available === 1
+            ? `<span class="badge-urgent-one">1 SEAT LEFT</span>`
+            : `<span class="badge-urgent-two">2 SEATS LEFT</span>`;
 
-      return `
-        <div class="radar-item-card radar-item-appeared" id="top-appeared-${c.uniqueness}">
-          <div class="radar-item-header">
-            <div style="display: flex; align-items: center; gap: 0.4rem;">
-              <strong style="color: #fff; font-size: 0.95rem;">${c.course_code}</strong>
-              <span class="section-badge" style="background: rgba(245, 158, 11, 0.2); color: #fde047; padding: 1px 6px; font-size: 0.7rem;">Sec ${c.section}</span>
-              ${urgencyBadge}
+        return `
+          <article class="radar-item-card radar-item-appeared ${isFreshArrival ? "radar-item-enter" : ""}">
+            <div class="radar-item-header">
+              <div class="radar-item-code-group">
+                <strong class="radar-course-code">${escapeHtml(c.course_code)}</strong>
+                <span class="section-badge">Sec ${escapeHtml(c.section)}</span>
+                ${urgencyBadge}
+              </div>
+              <span class="avail-chip-low">${c.available} / ${c.capacity} Available</span>
             </div>
-            <span style="font-size: 0.75rem; color: #fde047; font-weight: 700; background: rgba(245, 158, 11, 0.15); padding: 2px 7px; border-radius: 6px;">
-              ${c.available} / ${c.capacity} Available
-            </span>
-          </div>
-          <div class="radar-item-title">${c.title}</div>
-          <div class="radar-item-meta">
-            <span>👤 ${c.instructor || "TBA"}</span>
-            <span>📍 ${c.classroom || "TBA"}</span>
-            <span>📅 ${c.schedule_raw || "TBA"}</span>
-          </div>
-          <div class="radar-item-actions">
-            <div style="display: flex; gap: 0.35rem; align-items: center;">
-              <button class="btn btn-secondary btn-xs" onclick="copyCourseCode('${c.course_code} ${c.section}')" title="Copy code for Empower SIS registration" style="border-color: rgba(245, 158, 11, 0.35); color: #fde047;">
-                📋 Copy Code
-              </button>
-              <button class="btn btn-secondary btn-xs" onclick="triggerTestSeatFill('${c.uniqueness}')" title="Simulate a student taking this seat (fills the seat)" style="color: #94a3b8; font-size: 0.65rem;">
-                ✕ Mark Filled
-              </button>
+            <div class="radar-item-title">${escapeHtml(c.title)}</div>
+            <div class="radar-item-meta">
+              <span>Instructor: ${escapeHtml(c.instructor || "TBA")}</span>
+              <span>Room: ${escapeHtml(c.classroom || "TBA")}</span>
+              <span>Schedule: ${escapeHtml(c.schedule_raw || "TBA")}</span>
             </div>
-            <div style="display: flex; gap: 0.35rem;">
-              <button class="btn btn-notify-sm" onclick="openNotifyModal('${c.course_code}', '${c.section}', '${c.uniqueness}', '${(c.title || '').replace(/'/g, "\\'")}')" style="font-size: 0.68rem; padding: 0.2rem 0.5rem;">
-                🔔 Alert
-              </button>
-              <button class="btn btn-secondary btn-xs" onclick="filterToCourse('${c.course_code}')">
-                View &rarr;
-              </button>
+            <div class="radar-item-actions">
+              <div class="radar-btn-row">
+                <button
+                  type="button"
+                  class="btn btn-iron btn-xs"
+                  data-action="copy-code"
+                  data-copy="${escapeHtml(`${c.course_code} ${c.section}`)}"
+                  title="Copy course code for Empower SIS"
+                >
+                  📋 Copy Code
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-iron btn-xs"
+                  data-action="mark-filled"
+                  data-uniqueness="${escapeHtml(c.uniqueness)}"
+                  title="Simulate seat filled (Admin test)"
+                >
+                  ✕ Mark Filled
+                </button>
+              </div>
+              <div class="radar-btn-row">
+                <button
+                  type="button"
+                  class="btn-notify-sm"
+                  data-action="open-subscribe"
+                  data-uniqueness="${escapeHtml(c.uniqueness)}"
+                  data-code="${escapeHtml(c.course_code)}"
+                  data-section="${escapeHtml(c.section)}"
+                  data-title="${escapeHtml(c.title)}"
+                >
+                  🔔 Subscribe
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-iron btn-xs"
+                  data-action="filter-course"
+                  data-code="${escapeHtml(c.course_code)}"
+                >
+                  View &rarr;
+                </button>
+              </div>
             </div>
-          </div>
-        </div>
-      `;
-    }).join("");
+          </article>
+        `;
+      })
+      .join("");
   }
+  state.knownBreachedIds = currentBreachedIds;
 }
 
-// Rendering Functions
+// ==========================================
+// Selectors, Stats, Targeting & Catalog Views
+// ==========================================
+
 function renderTermSelector() {
   const select = document.getElementById("term-select");
   if (!select) return;
 
   select.innerHTML = state.terms
-    .map((t) => `<option value="${t.id}" ${t.id === state.activeTerm ? "selected" : ""}>${t.name}</option>`)
+    .map(
+      (t) =>
+        `<option value="${escapeHtml(t.id)}" ${t.id === state.activeTerm ? "selected" : ""}>${escapeHtml(t.name)}</option>`
+    )
     .join("");
 
   select.onchange = (e) => {
     state.activeTerm = e.target.value;
     state.selectedDept = "ALL";
     state.searchQuery = "";
-    document.getElementById("search-input").value = "";
+    state.currentPage = 1;
+    state.radarInitialized = false;
+    state.knownNewIds.clear();
+    state.knownBreachedIds.clear();
+    savePrefs();
+    syncControlsWithState();
     loadAllData();
   };
 }
@@ -664,14 +992,25 @@ function renderDepartmentFilter() {
   if (!select) return;
 
   const totalSections = state.departments.reduce((sum, d) => sum + d.count, 0);
+  const validDepts = new Set(state.departments.map((d) => d.dept));
+  if (state.selectedDept !== "ALL" && validDepts.size > 0 && !validDepts.has(state.selectedDept)) {
+    state.selectedDept = "ALL";
+    savePrefs();
+  }
+
   let html = `<option value="ALL">All Departments (${totalSections})</option>`;
   html += state.departments
-    .map((d) => `<option value="${d.dept}" ${d.dept === state.selectedDept ? "selected" : ""}>${d.dept} &mdash; ${d.count} sections</option>`)
+    .map(
+      (d) =>
+        `<option value="${escapeHtml(d.dept)}" ${d.dept === state.selectedDept ? "selected" : ""}>${escapeHtml(d.dept)} &mdash; ${d.count} sections</option>`
+    )
     .join("");
 
   select.innerHTML = html;
   select.onchange = (e) => {
     state.selectedDept = e.target.value;
+    state.currentPage = 1;
+    savePrefs();
     renderCourses();
   };
 }
@@ -686,59 +1025,133 @@ function renderStats() {
   document.getElementById("stat-enrolled").textContent = `${s.total_enrolled || 0} enrolled`;
   document.getElementById("stat-full-count").textContent = s.full_sections || 0;
   document.getElementById("stat-low-count").textContent = `${s.low_sections || 0} low seats`;
+
   const newSecEl = document.getElementById("stat-new-sections");
   if (newSecEl) newSecEl.textContent = s.new_sections || 0;
+
+  const remCount = s.removed_sections_count || 0;
   const remSecEl = document.getElementById("stat-removed-sections");
-  if (remSecEl) remSecEl.textContent = s.removed_sections_count || 0;
+  if (remSecEl) remSecEl.textContent = remCount;
+
   const chipRemEl = document.getElementById("chip-removed-count");
-  if (chipRemEl) chipRemEl.textContent = s.removed_sections_count || 0;
-  const remBadge = document.getElementById("removed-badge");
-  if (remBadge) {
-    remBadge.textContent = s.removed_sections_count || 0;
-    remBadge.style.display = (s.removed_sections_count > 0) ? "inline-block" : "none";
-  }
+  if (chipRemEl) chipRemEl.textContent = remCount;
+
   document.getElementById("stat-watched-count").textContent = s.watched_count || 0;
 }
 
 function updateAlertBadge() {
   const badge = document.getElementById("alerts-badge");
+  if (!badge) return;
+  badge.textContent = state.alerts.length;
+  badge.classList.toggle("is-hidden", state.alerts.length === 0);
+}
+
+function getActiveFilterCount() {
+  let count = 0;
+  if (state.selectedStatus !== "all") count++;
+  if (state.selectedLevel !== "ALL") count++;
+  if (state.selectedDay !== "ALL") count++;
+  if (state.selectedDept !== "ALL") count++;
+  if (state.searchQuery.trim() !== "") count++;
+  return count;
+}
+
+function updateTargetingStatusUI() {
+  const count = getActiveFilterCount();
+  const badge = document.getElementById("active-filter-count");
+  const clearBtn = document.getElementById("clear-filters-btn");
+  const csvBtn = document.getElementById("export-csv-btn");
+
   if (badge) {
-    badge.textContent = state.alerts.length;
-    badge.style.display = state.alerts.length > 0 ? "inline-block" : "none";
+    badge.textContent = `${count} active`;
+    badge.classList.toggle("is-hidden", count === 0);
   }
+  if (clearBtn) {
+    clearBtn.disabled = count === 0;
+  }
+  if (csvBtn) {
+    // Removed view keeps its own single CSV button inside the Removed view banner
+    csvBtn.classList.toggle("is-hidden", state.selectedStatus === "removed");
+  }
+}
+
+function renderPaginationBar(totalItems, totalPages, startIdx, endIdx) {
+  if (totalPages <= 1) return "";
+
+  const pages = [];
+  const curr = state.currentPage;
+
+  for (let p = 1; p <= totalPages; p++) {
+    if (p === 1 || p === totalPages || (p >= curr - 1 && p <= curr + 1)) {
+      pages.push(p);
+    } else if (pages[pages.length - 1] !== "...") {
+      pages.push("...");
+    }
+  }
+
+  return `
+    <nav class="pagination-bar forged-plate" aria-label="Course catalog pagination">
+      <div class="pagination-info mono-num">
+        Showing ${startIdx + 1}&ndash;${endIdx} of ${totalItems}
+      </div>
+      <div class="pagination-controls">
+        <button
+          type="button"
+          class="btn btn-iron btn-sm"
+          data-action="page"
+          data-page="${curr - 1}"
+          ${curr <= 1 ? "disabled" : ""}
+        >
+          &larr; Prev
+        </button>
+        ${pages
+          .map((p) => {
+            if (p === "...") {
+              return `<span class="page-ellipsis" aria-hidden="true">...</span>`;
+            }
+            return `
+              <button
+                type="button"
+                class="chip mono-num ${p === curr ? "active" : ""}"
+                data-action="page"
+                data-page="${p}"
+                aria-label="Page ${p}"
+                ${p === curr ? 'aria-current="page"' : ""}
+              >
+                ${p}
+              </button>
+            `;
+          })
+          .join("")}
+        <button
+          type="button"
+          class="btn btn-iron btn-sm"
+          data-action="page"
+          data-page="${curr + 1}"
+          ${curr >= totalPages ? "disabled" : ""}
+        >
+          Next &rarr;
+        </button>
+      </div>
+    </nav>
+  `;
 }
 
 function renderCourses() {
   const container = document.getElementById("courses-container");
   if (!container) return;
 
-  renderTopRadarFeed();
+  updateTargetingStatusUI();
 
-  // Sync toolbar CSV button label & state
-  const csvBtn = document.getElementById("export-csv-btn");
-  if (csvBtn) {
-    if (state.selectedStatus === "removed") {
-      csvBtn.innerHTML = `📥 Removed CSV`;
-      csvBtn.title = "Download CSV exclusively for cancelled / removed sections";
-      csvBtn.style.borderColor = "rgba(244, 63, 94, 0.45)";
-      csvBtn.style.color = "#fda4af";
-    } else {
-      csvBtn.innerHTML = `📥 CSV`;
-      csvBtn.title = "Export Catalog to CSV";
-      csvBtn.style.borderColor = "";
-      csvBtn.style.color = "";
-    }
-  }
-
-  // If viewing removed / cancelled sections
+  // Removed / Cancelled Sections View
   if (state.selectedStatus === "removed") {
-    let filteredRemoved = state.removedSections.filter((c) => {
+    const filteredRemoved = state.removedSections.filter((c) => {
       if (state.selectedDept !== "ALL" && c.dept !== state.selectedDept) return false;
       if (state.searchQuery.trim()) {
         const q = state.searchQuery.toLowerCase().trim();
         const match =
-          c.course_code.toLowerCase().includes(q) ||
-          c.title.toLowerCase().includes(q) ||
+          (c.course_code || "").toLowerCase().includes(q) ||
+          (c.title || "").toLowerCase().includes(q) ||
           (c.instructor && c.instructor.toLowerCase().includes(q)) ||
           (c.classroom && c.classroom.toLowerCase().includes(q));
         if (!match) return false;
@@ -748,49 +1161,61 @@ function renderCourses() {
 
     document.getElementById("filtered-count").textContent = `${filteredRemoved.length} cancelled section${filteredRemoved.length === 1 ? "" : "s"} shown`;
 
+    const removedHeaderHtml = `
+      <div class="removed-banner-box forged-plate">
+        <div class="removed-banner-info">
+          <span class="removed-banner-icon" aria-hidden="true">🗑️</span>
+          <div>
+            <strong class="removed-banner-title">Removed Sections (${filteredRemoved.length})</strong>
+            <div class="removed-banner-desc">
+              Sections previously listed on Empower SIS for Spring 2027 that have been cancelled or dropped.
+            </div>
+          </div>
+        </div>
+        <div class="removed-banner-actions">
+          <button type="button" class="btn btn-danger-iron btn-sm" data-action="export-removed-csv">
+            📥 Download Removed CSV
+          </button>
+          <button type="button" class="btn btn-iron btn-sm" data-action="reset-filters">
+            &larr; Back to Active Courses
+          </button>
+        </div>
+      </div>
+    `;
+
     if (filteredRemoved.length === 0) {
       container.innerHTML = `
-        <div class="empty-state">
-          <div style="font-size: 3rem; margin-bottom: 1rem;">✅</div>
+        ${removedHeaderHtml}
+        <div class="empty-state forged-plate">
+          <div class="empty-icon" aria-hidden="true">✅</div>
           <h3>No removed sections found</h3>
-          <p>No course sections match your search among cancelled sections.</p>
-          <button class="btn btn-secondary" style="margin-top: 1rem;" onclick="resetFilters()">Reset All Filters</button>
+          <p>No cancelled course sections match your current search or department filter.</p>
+          <button type="button" class="btn btn-iron" data-action="reset-filters">Clear filters</button>
         </div>
       `;
       return;
     }
 
-    if (state.viewMode === "grid") {
-      container.innerHTML = `
-        <div style="background: rgba(244, 63, 94, 0.1); border: 1px solid rgba(244, 63, 94, 0.3); border-radius: 12px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
-          <div style="display: flex; align-items: center; gap: 0.6rem;">
-            <span style="font-size: 1.5rem;">🗑️</span>
-            <div>
-              <strong style="color: #fda4af; font-size: 0.95rem;">Cancelled / Removed Sections (${filteredRemoved.length})</strong>
-              <div style="color: #cbd5e1; font-size: 0.8rem;">These sections were previously listed on Empower SIS for Spring 2027 but have been cancelled or withdrawn by departments.</div>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-            <button class="btn btn-secondary" onclick="exportRemovedToCSV()" title="Download CSV exclusively for removed sections" style="border-color: rgba(244, 63, 94, 0.4); color: #fda4af; font-size: 0.8rem; display: inline-flex; align-items: center; gap: 0.35rem;">
-              📥 <span>Download Removed CSV</span>
-            </button>
-            <button class="btn btn-secondary" style="font-size: 0.8rem;" onclick="resetFilters()">← Back to Active Courses</button>
-          </div>
-        </div>
-        <div class="courses-grid">${filteredRemoved.map(renderRemovedCourseCard).join("")}</div>
-      `;
-    } else {
-      container.innerHTML = renderRemovedCourseTable(filteredRemoved);
-    }
+    const totalPages = Math.max(1, Math.ceil(filteredRemoved.length / PAGE_SIZE));
+    if (state.currentPage > totalPages) state.currentPage = totalPages;
+    const startIdx = (state.currentPage - 1) * PAGE_SIZE;
+    const endIdx = Math.min(filteredRemoved.length, startIdx + PAGE_SIZE);
+    const pagedRemoved = filteredRemoved.slice(startIdx, endIdx);
+    const paginationHtml = renderPaginationBar(filteredRemoved.length, totalPages, startIdx, endIdx);
+
+    const listHtml =
+      state.viewMode === "grid"
+        ? `<div class="courses-grid">${pagedRemoved.map(renderRemovedCourseCard).join("")}</div>`
+        : renderRemovedCourseTable(pagedRemoved);
+
+    container.innerHTML = `${removedHeaderHtml}${listHtml}${paginationHtml}`;
     return;
   }
 
-  // Filter courses in memory
-  let filtered = state.courses.filter((c) => {
-    // Dept filter
+  // Active Undergraduate Catalog Filtering
+  const filtered = state.courses.filter((c) => {
     if (state.selectedDept !== "ALL" && c.dept !== state.selectedDept) return false;
 
-    // Strict undergraduate filter: keep 100-400 levels & MATH 095, exclude postgraduate 500+
     const codeClean = (c.code || "").trim().toUpperCase();
     if (!codeClean.includes("095") && codeClean !== "95") {
       const matchNum = codeClean.match(/\d+/);
@@ -800,7 +1225,6 @@ function renderCourses() {
       }
     }
 
-    // Level filter (100, 200, 300, 400, 095)
     if (state.selectedLevel !== "ALL") {
       if (state.selectedLevel === "095") {
         if (!codeClean.includes("095") && codeClean !== "95") return false;
@@ -810,24 +1234,21 @@ function renderCourses() {
       }
     }
 
-    // Status filter
     if (state.selectedStatus === "open" && c.available <= 3) return false;
     if (state.selectedStatus === "low" && (c.available <= 0 || c.available > 3)) return false;
     if (state.selectedStatus === "full" && c.available > 0) return false;
     if (state.selectedStatus === "watched" && !c.is_watched) return false;
     if (state.selectedStatus === "new" && !c.is_new) return false;
 
-    // Day filter
     if (state.selectedDay !== "ALL") {
       if (!c.days || !c.days.includes(state.selectedDay)) return false;
     }
 
-    // Search query (code, title, instructor, classroom)
     if (state.searchQuery.trim()) {
       const q = state.searchQuery.toLowerCase().trim();
       const match =
-        c.course_code.toLowerCase().includes(q) ||
-        c.title.toLowerCase().includes(q) ||
+        (c.course_code || "").toLowerCase().includes(q) ||
+        (c.title || "").toLowerCase().includes(q) ||
         (c.instructor && c.instructor.toLowerCase().includes(q)) ||
         (c.classroom && c.classroom.toLowerCase().includes(q));
       if (!match) return false;
@@ -836,182 +1257,334 @@ function renderCourses() {
     return true;
   });
 
-  // Sort courses
   filtered.sort((a, b) => {
     if (state.sortBy === "available_asc") return a.available - b.available;
     if (state.sortBy === "available_desc") return b.available - a.available;
-    if (state.sortBy === "title") return a.title.localeCompare(b.title);
-    if (state.sortBy === "dept") return a.dept.localeCompare(b.dept);
-    return a.course_code.localeCompare(b.course_code) || a.section.localeCompare(b.section);
+    if (state.sortBy === "title") return (a.title || "").localeCompare(b.title || "");
+    if (state.sortBy === "dept") return (a.dept || "").localeCompare(b.dept || "");
+    return (a.course_code || "").localeCompare(b.course_code || "") || (a.section || "").localeCompare(b.section || "");
   });
 
   document.getElementById("filtered-count").textContent = `${filtered.length} section${filtered.length === 1 ? "" : "s"} shown`;
 
   if (filtered.length === 0) {
     container.innerHTML = `
-      <div class="empty-state">
-        <div style="font-size: 3rem; margin-bottom: 1rem;">🔍</div>
-        <h3>No courses match your criteria</h3>
-        <p>Try resetting filters or searching for another course code / instructor.</p>
-        <button class="btn btn-secondary" style="margin-top: 1rem;" onclick="resetFilters()">Reset All Filters</button>
+      <div class="empty-state forged-plate">
+        <div class="empty-icon" aria-hidden="true">⌕</div>
+        <h3>No matching courses found</h3>
+        <p>Try clearing your targeting filters or searching a different course code or instructor.</p>
+        <button type="button" class="btn btn-iron" data-action="reset-filters">Clear filters</button>
       </div>
     `;
     return;
   }
 
-  if (state.viewMode === "grid") {
-    container.innerHTML = `<div class="courses-grid">${filtered.map(renderCourseCard).join("")}</div>`;
-  } else {
-    container.innerHTML = renderCourseTable(filtered);
-  }
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  if (state.currentPage > totalPages) state.currentPage = totalPages;
+  const startIdx = (state.currentPage - 1) * PAGE_SIZE;
+  const endIdx = Math.min(filtered.length, startIdx + PAGE_SIZE);
+  const pageItems = filtered.slice(startIdx, endIdx);
+
+  const mainViewHtml =
+    state.viewMode === "grid"
+      ? `<div class="courses-grid">${pageItems.map(renderCourseCard).join("")}</div>`
+      : renderCourseTable(pageItems);
+
+  const paginationHtml = renderPaginationBar(filtered.length, totalPages, startIdx, endIdx);
+  container.innerHTML = `${mainViewHtml}${paginationHtml}`;
 }
 
 function renderCourseCard(c) {
-  const percentFilled = c.capacity > 0 ? Math.min(100, Math.round((c.enrolled / c.capacity) * 100)) : 0;
-  
-  // Status pill & bar color
+  const cap = c.capacity || 0;
+  const enrolled = Math.max(0, c.enrolled || 0);
+  const percentFilled = cap > 0 ? Math.min(100, Math.round((enrolled / cap) * 100)) : 0;
+
   let pillClass = "pill-open";
   let pillText = `${c.available} Open`;
-  let barColor = "linear-gradient(90deg, #10b981, #059669)";
+  let progressClass = "fill-open";
 
   if (c.available <= 0) {
     pillClass = "pill-full";
-    pillText = "FULL (0 Seats)";
-    barColor = "linear-gradient(90deg, #f43f5e, #e11d48)";
+    pillText = "Full";
+    progressClass = "fill-full";
   } else if (c.available <= 3) {
     pillClass = "pill-low";
-    pillText = `Only ${c.available} Left!`;
-    barColor = "linear-gradient(90deg, #f59e0b, #d97706)";
+    pillText = `${c.available} Left`;
+    progressClass = "fill-low";
   }
 
-  // Days list
   const allDays = ["M", "T", "W", "R", "F", "S"];
   const daysHtml = allDays
     .map((d) => `<span class="day-chip ${c.days && c.days.includes(d) ? "active-day" : ""}">${d}</span>`)
     .join("");
 
+  const watchLabel = c.is_watched
+    ? `Remove ${c.course_code} Sec ${c.section} from watchlist`
+    : `Add ${c.course_code} Sec ${c.section} to watchlist`;
+
   return `
-    <div class="course-card glass ${c.is_watched ? "is-watched" : ""}" id="card-${c.uniqueness}">
+    <article class="course-card forged-plate ${c.is_watched ? "is-watched" : ""}" id="card-${escapeHtml(c.uniqueness)}">
       <div>
         <div class="course-header">
           <div class="course-code-wrap">
-            <span class="course-code-badge">${c.course_code}</span>
-            <span class="section-badge">Sec ${c.section}</span>
-            ${c.is_new ? `<span style="background: rgba(34, 211, 238, 0.2); border: 1px solid rgba(34, 211, 238, 0.5); color: #67e8f9; font-size: 0.65rem; font-weight: 800; padding: 2px 6px; border-radius: 4px; letter-spacing: 0.05em;">NEW</span>` : ""}
-            <span class="dept-badge">${c.dept}</span>
+            <span class="course-code-badge">${escapeHtml(c.course_code)}</span>
+            <span class="section-badge">Sec ${escapeHtml(c.section)}</span>
+            ${c.is_new ? `<span class="badge-new-pill">NEW</span>` : ""}
+            <span class="dept-badge">${escapeHtml(c.dept)}</span>
           </div>
-          <button class="btn-star ${c.is_watched ? "starred" : ""}" 
-                  title="${c.is_watched ? 'Remove from Watchlist' : 'Watch for Seat Openings'}" 
-                  onclick="toggleWatchlist('${c.uniqueness}', event)">
+          <button
+            type="button"
+            class="btn-star ${c.is_watched ? "starred" : ""}"
+            aria-label="${escapeHtml(watchLabel)}"
+            aria-pressed="${c.is_watched ? "true" : "false"}"
+            title="${escapeHtml(watchLabel)}"
+            data-action="toggle-watch"
+            data-uniqueness="${escapeHtml(c.uniqueness)}"
+          >
             ${c.is_watched ? "★" : "☆"}
           </button>
         </div>
 
-        <h3 class="course-title" style="margin-top: 0.5rem;">${c.title}</h3>
+        <h3 class="course-title">${escapeHtml(c.title)}</h3>
       </div>
 
-      <!-- Seat Meter -->
       <div class="seat-meter-wrap">
         <div class="seat-meter-header">
-          <span style="font-weight: 600; color: #d1d5db;">
-            ${c.available} / ${c.capacity} Seats Available
-          </span>
+          <span class="mono-num">${c.available} / ${cap} Available seats</span>
           <span class="status-pill ${pillClass}">${pillText}</span>
         </div>
-        <div class="seat-meter-bar-bg">
-          <div class="seat-meter-bar-fill" style="width: ${percentFilled}%; background: ${barColor};"></div>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--text-dim); margin-top: 2px;">
-          <span>${c.enrolled} Enrolled (${percentFilled}%)</span>
-          <span>${c.credit} Credits</span>
+        <progress class="seat-progress ${progressClass}" value="${Math.min(enrolled, Math.max(1, cap))}" max="${Math.max(1, cap)}"></progress>
+        <div class="seat-meter-footer mono-num">
+          <span>${enrolled} Enrolled (${percentFilled}%)</span>
+          <span>${escapeHtml(c.credit || "3.00")} Credits</span>
         </div>
       </div>
 
-      <!-- Details -->
       <div class="course-meta">
         <div class="meta-row">
-          <span style="color: var(--text-dim);">👤 Instructor:</span>
-          <strong style="color: #e5e7eb;">${c.instructor || "TBA"}</strong>
+          <span class="meta-label">Instructor:</span>
+          <strong class="meta-strong">${escapeHtml(c.instructor || "TBA")}</strong>
         </div>
         <div class="meta-row">
-          <span style="color: var(--text-dim);">📍 Room:</span>
-          <span>${c.classroom || "TBA"}</span>
+          <span class="meta-label">Room:</span>
+          <span>${escapeHtml(c.classroom || "TBA")}</span>
         </div>
-        <div class="meta-row" style="justify-content: space-between; flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 0.4rem;">
-            <span style="color: var(--text-dim);">📅</span>
+        <div class="meta-row meta-row-schedule">
+          <div class="meta-days-group">
+            <span class="meta-label">Days:</span>
             <div class="days-chips">${daysHtml}</div>
           </div>
-          <span style="font-size: 0.75rem; color: #a5b4fc; font-weight: 500;">
-            ${c.time_range || "Schedule TBA"}
-          </span>
+          <span class="meta-time mono-num">${escapeHtml(c.time_range || "Schedule TBA")}</span>
         </div>
       </div>
 
-      <!-- Action Bar with Email Alert Button -->
       <div class="card-action-bar">
-        <button class="btn-notify-card" onclick="openSubscribeModal('${c.uniqueness}', '${c.course_code}', '${c.section}', '${(c.title || '').replace(/'/g, "\\'")}', event)">
-          <span>🔔</span>
-          <span>Notify Me on Email</span>
+        <button
+          type="button"
+          class="btn-notify-card"
+          data-action="open-subscribe"
+          data-uniqueness="${escapeHtml(c.uniqueness)}"
+          data-code="${escapeHtml(c.course_code)}"
+          data-section="${escapeHtml(c.section)}"
+          data-title="${escapeHtml(c.title)}"
+        >
+          <span aria-hidden="true">🔔</span>
+          <span>Subscribe</span>
         </button>
       </div>
-    </div>
+    </article>
   `;
 }
 
 function renderCourseTable(courses) {
   return `
-    <div class="table-wrap glass">
-      <table class="courses-table">
-        <thead>
-          <tr>
-            <th>Watch</th>
-            <th>Code</th>
-            <th>Sec</th>
-            <th>Title</th>
-            <th>Instructor</th>
-            <th>Schedule</th>
-            <th>Room</th>
-            <th>Seats (Avail / Cap)</th>
-            <th>Status</th>
-            <th>Email Alert</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${courses.map((c) => {
-            let pillClass = c.available <= 0 ? "pill-full" : (c.available <= 3 ? "pill-low" : "pill-open");
-            let pillText = c.available <= 0 ? "FULL" : `${c.available} Left`;
-            return `
-              <tr class="${c.is_watched ? "is-watched" : ""}">
-                <td>
-                  <button class="btn-star ${c.is_watched ? "starred" : ""}" onclick="toggleWatchlist('${c.uniqueness}', event)">
-                    ${c.is_watched ? "★" : "☆"}
-                  </button>
-                </td>
-                <td><strong>${c.course_code}</strong></td>
-                <td>
-                  <span class="section-badge">${c.section}</span>
-                  ${c.is_new ? `<span style="background: rgba(34, 211, 238, 0.2); border: 1px solid rgba(34, 211, 238, 0.5); color: #67e8f9; font-size: 0.65rem; font-weight: 800; padding: 1px 4px; border-radius: 4px; margin-left: 2px;">NEW</span>` : ""}
-                </td>
-                <td>${c.title}</td>
-                <td>${c.instructor || "TBA"}</td>
-                <td><span style="font-size: 0.75rem; color: #a5b4fc;">${c.schedule_raw}</span></td>
-                <td>${c.classroom || "TBA"}</td>
-                <td><strong>${c.available}</strong> / ${c.capacity}</td>
-                <td><span class="status-pill ${pillClass}">${pillText}</span></td>
-                <td>
-                  <button class="btn-notify-sm" onclick="openSubscribeModal('${c.uniqueness}', '${c.course_code}', '${c.section}', '${(c.title || '').replace(/'/g, "\\'")}', event)">
-                    🔔 Alert
-                  </button>
-                </td>
-              </tr>
-            `;
-          }).join("")}
-        </tbody>
-      </table>
+    <div class="table-shell forged-plate">
+      <div class="table-wrap">
+        <table class="courses-table">
+          <thead>
+            <tr>
+              <th>Watch</th>
+              <th>Code</th>
+              <th>Sec</th>
+              <th>Title</th>
+              <th>Instructor</th>
+              <th>Schedule</th>
+              <th>Room</th>
+              <th>Seats</th>
+              <th>Status</th>
+              <th>Alert</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${courses
+              .map((c) => {
+                const pillClass = c.available <= 0 ? "pill-full" : c.available <= 3 ? "pill-low" : "pill-open";
+                const pillText = c.available <= 0 ? "Full" : c.available <= 3 ? `${c.available} Left` : `${c.available} Open`;
+                const watchLabel = c.is_watched
+                  ? `Remove ${c.course_code} Sec ${c.section} from watchlist`
+                  : `Add ${c.course_code} Sec ${c.section} to watchlist`;
 
+                return `
+                  <tr class="${c.is_watched ? "is-watched" : ""}">
+                    <td>
+                      <button
+                        type="button"
+                        class="btn-star ${c.is_watched ? "starred" : ""}"
+                        aria-label="${escapeHtml(watchLabel)}"
+                        aria-pressed="${c.is_watched ? "true" : "false"}"
+                        data-action="toggle-watch"
+                        data-uniqueness="${escapeHtml(c.uniqueness)}"
+                      >
+                        ${c.is_watched ? "★" : "☆"}
+                      </button>
+                    </td>
+                    <td class="table-code">${escapeHtml(c.course_code)}</td>
+                    <td>
+                      <span class="section-badge">${escapeHtml(c.section)}</span>
+                      ${c.is_new ? `<span class="badge-new-pill">NEW</span>` : ""}
+                    </td>
+                    <td>${escapeHtml(c.title)}</td>
+                    <td>${escapeHtml(c.instructor || "TBA")}</td>
+                    <td class="table-schedule mono-num">${escapeHtml(c.schedule_raw || "TBA")}</td>
+                    <td>${escapeHtml(c.classroom || "TBA")}</td>
+                    <td class="table-seats mono-num"><strong>${c.available}</strong> / ${c.capacity}</td>
+                    <td><span class="status-pill ${pillClass}">${pillText}</span></td>
+                    <td>
+                      <button
+                        type="button"
+                        class="btn-notify-sm"
+                        data-action="open-subscribe"
+                        data-uniqueness="${escapeHtml(c.uniqueness)}"
+                        data-code="${escapeHtml(c.course_code)}"
+                        data-section="${escapeHtml(c.section)}"
+                        data-title="${escapeHtml(c.title)}"
+                      >
+                        🔔 Subscribe
+                      </button>
+                    </td>
+                  </tr>
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
     </div>
   `;
+}
+
+function renderRemovedCourseCard(c) {
+  const removedDate = c.removed_at
+    ? new Date(c.removed_at).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+    : "Recently";
+
+  return `
+    <article class="course-card forged-plate is-removed" id="card-${escapeHtml(c.uniqueness)}">
+      <div>
+        <div class="course-header">
+          <div class="course-code-wrap">
+            <span class="course-code-badge course-code-removed">${escapeHtml(c.course_code)}</span>
+            <span class="section-badge section-badge-removed">Sec ${escapeHtml(c.section)}</span>
+            <span class="badge-cancelled-pill">CANCELLED</span>
+            <span class="dept-badge">${escapeHtml(c.dept || "")}</span>
+          </div>
+        </div>
+        <h3 class="course-title table-title-removed">${escapeHtml(c.title)}</h3>
+      </div>
+
+      <div class="removed-date-bar">
+        <span>Dropped from Empower</span>
+        <span class="mono-num">${escapeHtml(removedDate)}</span>
+      </div>
+
+      <div class="course-meta">
+        <div class="meta-row">
+          <span class="meta-label">Former Instructor:</span>
+          <strong class="meta-strong">${escapeHtml(c.instructor || "TBA")}</strong>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">Room:</span>
+          <span>${escapeHtml(c.classroom || "TBA")}</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">Previous Schedule:</span>
+          <span class="mono-num">${escapeHtml(c.schedule_raw || "Schedule TBA")}</span>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderRemovedCourseTable(courses) {
+  return `
+    <div class="table-shell forged-plate">
+      <div class="table-wrap">
+        <table class="courses-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Code</th>
+              <th>Sec</th>
+              <th>Title</th>
+              <th>Former Instructor</th>
+              <th>Previous Schedule</th>
+              <th>Room</th>
+              <th>Removed At</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${courses
+              .map((c) => {
+                const removedDate = c.removed_at
+                  ? new Date(c.removed_at).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                  : "Recently";
+                return `
+                  <tr class="is-removed-row">
+                    <td><span class="badge-cancelled-pill">CANCELLED</span></td>
+                    <td class="table-code-removed">${escapeHtml(c.course_code)}</td>
+                    <td><span class="section-badge section-badge-removed">Sec ${escapeHtml(c.section)}</span></td>
+                    <td class="table-title-removed">${escapeHtml(c.title)}</td>
+                    <td>${escapeHtml(c.instructor || "TBA")}</td>
+                    <td class="table-schedule mono-num">${escapeHtml(c.schedule_raw || "TBA")}</td>
+                    <td>${escapeHtml(c.classroom || "TBA")}</td>
+                    <td class="table-schedule mono-num">${escapeHtml(removedDate)}</td>
+                  </tr>
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+// ==========================================
+// Filters, Pagination & Exports
+// ==========================================
+
+function filterToCourse(code) {
+  state.searchQuery = code || "";
+  state.selectedStatus = "all";
+  state.currentPage = 1;
+  savePrefs();
+  syncControlsWithState();
+  renderCourses();
+  dismissBanner();
+
+  const el = document.getElementById("courses-container");
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function filterToStatus(status) {
+  state.selectedStatus = status;
+  state.currentPage = 1;
+  savePrefs();
+  syncControlsWithState();
+  renderCourses();
+
+  const el = document.getElementById("courses-container");
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function resetFilters() {
@@ -1020,19 +1593,9 @@ function resetFilters() {
   state.selectedStatus = "all";
   state.selectedLevel = "ALL";
   state.selectedDay = "ALL";
-  document.getElementById("search-input").value = "";
-  document.getElementById("dept-select").value = "ALL";
-  
-  document.querySelectorAll(".chip[data-status]").forEach((el) => {
-    el.classList.toggle("active", el.dataset.status === "all");
-  });
-  document.querySelectorAll(".chip[data-level]").forEach((el) => {
-    el.classList.toggle("active", el.dataset.level === "ALL");
-  });
-  document.querySelectorAll(".chip[data-day]").forEach((el) => {
-    el.classList.toggle("active", el.dataset.day === "ALL");
-  });
-
+  state.currentPage = 1;
+  savePrefs();
+  syncControlsWithState();
   renderCourses();
 }
 
@@ -1047,12 +1610,25 @@ function exportToCSV() {
     return;
   }
 
-  const headers = ["Term", "Course Code", "Section", "Title", "Credit", "Instructor", "Classroom", "Schedule", "Available Seats", "Total Capacity", "Enrolled", "Status"];
+  const headers = [
+    "Term",
+    "Course Code",
+    "Section",
+    "Title",
+    "Credit",
+    "Instructor",
+    "Classroom",
+    "Schedule",
+    "Available Seats",
+    "Total Capacity",
+    "Enrolled",
+    "Status",
+  ];
   const rows = state.courses.map((c) => [
     c.term,
-    `"${c.course_code}"`,
-    `"${c.section}"`,
-    `"${c.title.replace(/"/g, '""')}"`,
+    `"${(c.course_code || "").replace(/"/g, '""')}"`,
+    `"${(c.section || "").replace(/"/g, '""')}"`,
+    `"${(c.title || "").replace(/"/g, '""')}"`,
     c.credit,
     `"${(c.instructor || "").replace(/"/g, '""')}"`,
     `"${(c.classroom || "").replace(/"/g, '""')}"`,
@@ -1060,7 +1636,7 @@ function exportToCSV() {
     c.available,
     c.capacity,
     c.enrolled,
-    c.seat_status
+    c.seat_status,
   ]);
 
   const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");
@@ -1071,19 +1647,14 @@ function exportToCSV() {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  showToast("📥 Exported course catalog to CSV!", "success");
+  showToast("Exported course catalog to CSV.", "success");
 }
 
 function exportRemovedToCSV() {
   const term = state.activeTerm || "2027SP";
   let url = `/api/removed-sections/csv?term=${encodeURIComponent(term)}`;
 
-  // If search or department filter is active, pass it to filter the CSV
-  const modalSearch = document.getElementById("removed-modal-search");
-  const modalVal = modalSearch ? modalSearch.value.trim() : "";
-  if (modalVal) {
-    url += `&search=${encodeURIComponent(modalVal)}`;
-  } else if (state.selectedStatus === "removed") {
+  if (state.selectedStatus === "removed") {
     if (state.searchQuery && state.searchQuery.trim()) {
       url += `&search=${encodeURIComponent(state.searchQuery.trim())}`;
     }
@@ -1098,13 +1669,16 @@ function exportRemovedToCSV() {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  showToast("📥 Downloading Removed Sections CSV...", "success");
+  showToast("Downloading Removed Sections CSV...", "success");
 }
 
-// Background sync countdown
+// ==========================================
+// Background Polling Timer
+// ==========================================
+
 function startCountdownTimer() {
   if (state.countdownTimer) clearInterval(state.countdownTimer);
-  state.syncCountdown = 30;
+  state.syncCountdown = state.pollIntervalSeconds || 30;
 
   state.countdownTimer = setInterval(() => {
     if (!state.autoSyncEnabled) return;
@@ -1113,193 +1687,112 @@ function startCountdownTimer() {
     if (el) el.textContent = `${state.syncCountdown}s`;
 
     if (state.syncCountdown <= 0) {
-      state.syncCountdown = 30;
+      state.syncCountdown = state.pollIntervalSeconds || 30;
       refreshFromEmpower();
     }
   }, 1000);
 }
 
 function resetCountdown() {
-  state.syncCountdown = 30;
+  state.syncCountdown = state.pollIntervalSeconds || 30;
   const el = document.getElementById("sync-countdown");
-  if (el) el.textContent = "30s";
+  if (el) el.textContent = `${state.syncCountdown}s`;
 }
 
-// Alerts Drawer
+// ==========================================
+// Command Gear Menu & Modals (Esc Support)
+// ==========================================
+
+function closeCommandMenu() {
+  const dropdown = document.getElementById("command-menu-dropdown");
+  const btn = document.getElementById("command-menu-btn");
+  if (dropdown) dropdown.classList.remove("is-open");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function toggleCommandMenu() {
+  const dropdown = document.getElementById("command-menu-dropdown");
+  const btn = document.getElementById("command-menu-btn");
+  if (!dropdown || !btn) return;
+  const isOpen = dropdown.classList.toggle("is-open");
+  btn.setAttribute("aria-expanded", String(isOpen));
+}
+
+function openModal(modalId) {
+  closeCommandMenu();
+  const modal = document.getElementById(modalId);
+  if (!modal) return;
+  modal.classList.add("is-open");
+}
+
+function closeModal(modalId) {
+  const modal = document.getElementById(modalId);
+  if (!modal) return;
+  modal.classList.remove("is-open");
+  if (modalId === "subscribe-modal") {
+    currentSubTarget = null;
+  }
+}
+
+function closeTopmostModal() {
+  const openModals = Array.from(document.querySelectorAll(".modal-overlay.is-open"));
+  if (openModals.length > 0) {
+    closeModal(openModals[openModals.length - 1].id);
+    return true;
+  }
+  const dropdown = document.getElementById("command-menu-dropdown");
+  if (dropdown && dropdown.classList.contains("is-open")) {
+    closeCommandMenu();
+    return true;
+  }
+  return false;
+}
+
 function openAlertsModal() {
-  const modal = document.getElementById("alerts-modal");
   const list = document.getElementById("alerts-modal-list");
-  if (!modal || !list) return;
+  if (!list) return;
 
   if (state.alerts.length === 0) {
-    list.innerHTML = `<div class="empty-state"><p>No seat change alerts recorded yet. When a seat opens in a full course, it will appear here!</p></div>`;
-  } else {
-    list.innerHTML = state.alerts.map((a) => `
-      <div class="alert-item alert-opened">
-        <div style="font-weight: 600; color: #a7f3d0;">${a.message}</div>
-        <div class="alert-time">${new Date(a.created_at || Date.now()).toLocaleString()}</div>
+    list.innerHTML = `
+      <div class="empty-state">
+        <p>No seat change alerts recorded yet. When a seat opens or a section is added, it will appear here.</p>
       </div>
-    `).join("");
+    `;
+  } else {
+    list.innerHTML = state.alerts
+      .map(
+        (a) => `
+          <div class="alert-item">
+            <div class="alert-item-msg">${escapeHtml(a.message)}</div>
+            <div class="alert-time">${escapeHtml(new Date(a.created_at || Date.now()).toLocaleString())}</div>
+          </div>
+        `
+      )
+      .join("");
   }
 
-  modal.style.display = "flex";
+  openModal("alerts-modal");
 }
 
-function closeAlertsModal() {
-  const modal = document.getElementById("alerts-modal");
-  if (modal) modal.style.display = "none";
-}
-
-// Notification & Sound Toggles
-function updateNotificationBtnUI() {
-  const btn = document.getElementById("notify-toggle-btn");
-  if (btn) {
-    if (state.desktopNotifications) {
-      btn.innerHTML = `🔔 Alerts On`;
-      btn.classList.add("btn-amber");
-    } else {
-      btn.innerHTML = `🔕 Enable Alerts`;
-      btn.classList.remove("btn-amber");
-    }
-  }
-}
-
-function toggleSound() {
-  state.soundEnabled = !state.soundEnabled;
-  localStorage.setItem("fccu_sound", state.soundEnabled);
-  const btn = document.getElementById("sound-toggle-btn");
-  if (btn) {
-    btn.innerHTML = state.soundEnabled ? `🔊 Sound On` : `🔇 Muted`;
-  }
-  if (state.soundEnabled) playAlertChime();
-  showToast(state.soundEnabled ? "Audio chimes enabled" : "Audio chimes muted", "info");
-}
-
-// Initial setup
-async function loadAllData() {
-  await Promise.all([
-    loadCourses(),
-    loadStats(),
-    loadDepartments(),
-    loadAlerts(),
-    loadRemovedSections()
-  ]);
-  resetCountdown();
-}
-
-document.addEventListener("DOMContentLoaded", async () => {
-  // Bind UI Controls
-  const searchInput = document.getElementById("search-input");
-  let searchTimeout;
-  if (searchInput) {
-    searchInput.addEventListener("input", (e) => {
-      clearTimeout(searchTimeout);
-      searchTimeout = setTimeout(() => {
-        state.searchQuery = e.target.value;
-        renderCourses();
-      }, 150);
-    });
-  }
-
-  // Sort dropdown
-  const sortSelect = document.getElementById("sort-select");
-  if (sortSelect) {
-    sortSelect.addEventListener("change", (e) => {
-      state.sortBy = e.target.value;
-      renderCourses();
-    });
-  }
-
-  // Status Filter Chips
-  document.querySelectorAll(".chip[data-status]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      document.querySelectorAll(".chip[data-status]").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
-      state.selectedStatus = chip.dataset.status;
-      renderCourses();
-    });
-  });
-
-  // Level Filter Chips (100-400 & MATH 095)
-  document.querySelectorAll(".chip[data-level]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      document.querySelectorAll(".chip[data-level]").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
-      state.selectedLevel = chip.dataset.level;
-      renderCourses();
-    });
-  });
-
-  // Day Filter Chips
-  document.querySelectorAll(".chip[data-day]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      document.querySelectorAll(".chip[data-day]").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
-      state.selectedDay = chip.dataset.day;
-      renderCourses();
-    });
-  });
-
-  // View switch (grid vs table)
-  const viewGridBtn = document.getElementById("view-grid-btn");
-  const viewTableBtn = document.getElementById("view-table-btn");
-  if (viewGridBtn && viewTableBtn) {
-    viewGridBtn.addEventListener("click", () => {
-      state.viewMode = "grid";
-      viewGridBtn.classList.add("active");
-      viewTableBtn.classList.remove("active");
-      renderCourses();
-    });
-    viewTableBtn.addEventListener("click", () => {
-      state.viewMode = "table";
-      viewTableBtn.classList.add("active");
-      viewGridBtn.classList.remove("active");
-      renderCourses();
-    });
-  }
-
-  updateNotificationBtnUI();
-  await loadTerms();
-  await loadAllData();
-  startCountdownTimer();
-  // Defer SSE stream until initial page data is rendered so mobile connection pool isn't saturated
-  setTimeout(setupEventStream, 300);
-});
-
-// ==========================================
-// Email Alert Subscriptions Management
-// ==========================================
-
-let currentSubTarget = null;
-
-function openSubscribeModal(uniqueness, courseCode, section, title, event) {
-  if (event) event.stopPropagation();
-
+function openSubscribeModal(uniqueness, courseCode, section, title) {
   currentSubTarget = { uniqueness, courseCode, section, title };
-  document.getElementById("sub-modal-code").textContent = courseCode;
-  document.getElementById("sub-modal-sec").textContent = `Sec ${section}`;
-  document.getElementById("sub-modal-title").textContent = title;
+  document.getElementById("sub-modal-code").textContent = courseCode || "";
+  document.getElementById("sub-modal-sec").textContent = `Sec ${section || ""}`;
+  document.getElementById("sub-modal-title").textContent = title || "";
 
-  // Pre-fill email if previously saved
   const savedEmail = localStorage.getItem("fccu_user_email") || "";
   const emailInput = document.getElementById("sub-email-input");
-  if (emailInput) {
-    emailInput.value = savedEmail;
-  }
+  if (emailInput) emailInput.value = savedEmail;
 
-  // Reset options and status
   document.getElementById("sub-opt-seat").checked = true;
   document.getElementById("sub-opt-newsec").checked = true;
+
   const statusMsg = document.getElementById("sub-status-msg");
-  statusMsg.style.display = "none";
+  statusMsg.className = "status-banner is-hidden";
   statusMsg.textContent = "";
 
-  document.getElementById("subscribe-modal").style.display = "flex";
-}
-
-function closeSubscribeModal() {
-  document.getElementById("subscribe-modal").style.display = "none";
-  currentSubTarget = null;
+  openModal("subscribe-modal");
+  if (emailInput) emailInput.focus();
 }
 
 async function submitSubscription(e) {
@@ -1315,27 +1808,23 @@ async function submitSubscription(e) {
 
   if (!email) return;
   if (!notifySeatOpen && !notifyNewSection) {
-    statusMsg.style.display = "block";
-    statusMsg.style.background = "rgba(239, 68, 68, 0.2)";
-    statusMsg.style.border = "1px solid #ef4444";
-    statusMsg.style.color = "#fca5a5";
+    statusMsg.className = "status-banner status-error";
     statusMsg.textContent = "Please select at least one notification option.";
     return;
   }
 
-  // Save email locally for convenience
   localStorage.setItem("fccu_user_email", email);
 
   const origBtn = submitBtn.innerHTML;
   submitBtn.disabled = true;
-  submitBtn.innerHTML = `<span>⏳</span> Subscribing...`;
+  submitBtn.innerHTML = `<span aria-hidden="true">⏳</span><span>Subscribing...</span>`;
 
   try {
     const res = await fetch("/api/subscriptions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        email: email,
+        email,
         course_code: currentSubTarget.courseCode,
         section: currentSubTarget.section,
         uniqueness: currentSubTarget.uniqueness,
@@ -1348,28 +1837,16 @@ async function submitSubscription(e) {
     const data = await res.json();
 
     if (res.ok && data.success) {
-      statusMsg.style.display = "block";
-      statusMsg.style.background = "rgba(16, 185, 129, 0.2)";
-      statusMsg.style.border = "1px solid #10b981";
-      statusMsg.style.color = "#6ee7b7";
-      statusMsg.innerHTML = `✅ <strong>Alert Active!</strong> We will email <em>${email}</em> immediately when a seat opens or new section is added.`;
-      showToast(`🔔 Email alert confirmed for ${currentSubTarget.courseCode} Sec ${currentSubTarget.section}!`, "success");
-
-      setTimeout(() => {
-        closeSubscribeModal();
-      }, 1800);
+      statusMsg.className = "status-banner status-success";
+      statusMsg.innerHTML = `<strong>Alert Active.</strong> We will email <em>${escapeHtml(email)}</em> immediately when a seat opens or new section is added.`;
+      showToast(`Subscribed to ${currentSubTarget.courseCode} Sec ${currentSubTarget.section}.`, "success");
+      setTimeout(() => closeModal("subscribe-modal"), 1700);
     } else {
-      statusMsg.style.display = "block";
-      statusMsg.style.background = "rgba(239, 68, 68, 0.2)";
-      statusMsg.style.border = "1px solid #ef4444";
-      statusMsg.style.color = "#fca5a5";
+      statusMsg.className = "status-banner status-error";
       statusMsg.textContent = data.detail || "Failed to save subscription.";
     }
   } catch (err) {
-    statusMsg.style.display = "block";
-    statusMsg.style.background = "rgba(239, 68, 68, 0.2)";
-    statusMsg.style.border = "1px solid #ef4444";
-    statusMsg.style.color = "#fca5a5";
+    statusMsg.className = "status-banner status-error";
     statusMsg.textContent = "Network error. Please try again.";
   } finally {
     submitBtn.disabled = false;
@@ -1380,71 +1857,69 @@ async function submitSubscription(e) {
 async function updateEmailProviderBadge() {
   const badge = document.getElementById("test-email-provider-badge");
   if (!badge) return;
+
+  badge.className = "provider-badge mono-num";
   try {
     const res = await fetch("/api/email/status");
     const data = await res.json();
     if (data.provider === "resend_api") {
-      badge.textContent = "🟢 Resend API (Ready)";
-      badge.style.color = "#34d399";
-      badge.style.background = "rgba(16, 185, 129, 0.15)";
-      badge.style.border = "1px solid rgba(16, 185, 129, 0.3)";
-      badge.title = "Emails will send over HTTPS port 443 via Resend API.";
+      badge.textContent = "Resend API (Ready)";
+      badge.classList.add("is-ready");
+      badge.title = "Emails send over HTTPS via Resend API.";
     } else if (data.provider === "brevo_api") {
-      badge.textContent = "🟢 Brevo API (Ready)";
-      badge.style.color = "#34d399";
-      badge.style.background = "rgba(16, 185, 129, 0.15)";
-      badge.style.border = "1px solid rgba(16, 185, 129, 0.3)";
-      badge.title = "Emails will send over HTTPS port 443 via Brevo API.";
+      badge.textContent = "Brevo API (Ready)";
+      badge.classList.add("is-ready");
+      badge.title = "Emails send over HTTPS via Brevo API.";
     } else if (data.is_smtp_blocked) {
-      badge.textContent = "🔴 Gmail (Blocked by Render)";
-      badge.style.color = "#f87171";
-      badge.style.background = "rgba(239, 68, 68, 0.15)";
-      badge.style.border = "1px solid rgba(239, 68, 68, 0.3)";
-      badge.title = "Render Free Tier blocks outbound SMTP ports 465/587. Add RESEND_API_KEY in Render!";
+      badge.textContent = "Gmail (Blocked by Render)";
+      badge.classList.add("is-blocked");
+      badge.title = "Render Free Tier blocks SMTP ports 465/587. Use RESEND_API_KEY.";
     } else if (data.provider === "gmail_smtp") {
-      badge.textContent = "🟡 Gmail SMTP";
-      badge.style.color = "#fde047";
-      badge.style.background = "rgba(234, 179, 8, 0.15)";
-      badge.style.border = "1px solid rgba(234, 179, 8, 0.3)";
+      badge.textContent = "Gmail SMTP";
+      badge.classList.add("is-warn");
     } else {
-      badge.textContent = "⚪ Simulation Only";
-      badge.style.color = "#94a3b8";
-      badge.style.background = "rgba(148, 163, 184, 0.15)";
-      badge.style.border = "1px solid rgba(148, 163, 184, 0.3)";
+      badge.textContent = "Simulation Only";
     }
   } catch (e) {
     badge.textContent = "Provider: Unknown";
   }
 }
 
-function openManageSubscriptionsModal() {
-  const modal = document.getElementById("manage-subs-modal");
+function openManageSubscriptionsModal(focusTestEmail = false) {
   const emailInput = document.getElementById("manage-subs-email-input");
+  const testInput = document.getElementById("test-email-input");
   const savedEmail = localStorage.getItem("fccu_user_email") || "";
   if (emailInput && savedEmail) {
     emailInput.value = savedEmail;
     lookupSubscriptions();
   }
+  if (testInput && savedEmail && !testInput.value) {
+    testInput.value = savedEmail;
+  }
   updateEmailProviderBadge();
-  modal.style.display = "flex";
-}
+  openModal("manage-subs-modal");
 
-function closeManageSubscriptionsModal() {
-  document.getElementById("manage-subs-modal").style.display = "none";
+  if (focusTestEmail && testInput) {
+    setTimeout(() => {
+      testInput.scrollIntoView({ behavior: "smooth", block: "center" });
+      testInput.focus();
+    }, 80);
+  }
 }
 
 async function lookupSubscriptions() {
   const emailInput = document.getElementById("manage-subs-email-input");
   const listEl = document.getElementById("manage-subs-list");
-  const email = emailInput.value.trim();
+  if (!emailInput || !listEl) return;
 
+  const email = emailInput.value.trim();
   if (!email) {
-    listEl.innerHTML = `<div style="color: #94a3b8; font-size: 0.85rem; padding: 1rem; text-align: center;">Please enter your email address.</div>`;
+    listEl.innerHTML = `<div class="subs-empty">Please enter your email address.</div>`;
     return;
   }
 
   localStorage.setItem("fccu_user_email", email);
-  listEl.innerHTML = `<div style="color: #94a3b8; font-size: 0.85rem; padding: 1rem; text-align: center;">Searching for active alerts...</div>`;
+  listEl.innerHTML = `<div class="subs-empty">Searching for active alerts...</div>`;
 
   try {
     const res = await fetch(`/api/subscriptions?email=${encodeURIComponent(email)}`);
@@ -1453,44 +1928,53 @@ async function lookupSubscriptions() {
 
     if (subs.length === 0) {
       listEl.innerHTML = `
-        <div style="background: rgba(15, 23, 42, 0.5); padding: 1.5rem; border-radius: 10px; text-align: center; color: #94a3b8; font-size: 0.85rem;">
-          No active alerts found for <strong>${email}</strong>.<br>
-          Click <strong>🔔 Notify Me on Email</strong> on any course card to set one up!
+        <div class="subs-empty">
+          No active alerts found for <strong>${escapeHtml(email)}</strong>.<br />
+          Click <strong>🔔 Subscribe</strong> on any course to set one up.
         </div>
       `;
       return;
     }
 
-    listEl.innerHTML = subs.map((s) => {
-      const secText = s.section && s.section !== "ALL" ? `Sec ${s.section}` : "All Sections";
-      return `
-        <div class="sub-item-card">
-          <div>
-            <div style="display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.2rem;">
-              <strong style="color: #60a5fa; font-size: 0.95rem;">${s.course_code}</strong>
-              <span class="section-badge" style="font-size: 0.7rem;">${secText}</span>
-              ${s.capacity ? `<span style="font-size: 0.7rem; color: #94a3b8;">(${s.available}/${s.capacity} seats)</span>` : ""}
+    listEl.innerHTML = subs
+      .map((s) => {
+        const secText = s.section && s.section !== "ALL" ? `Sec ${s.section}` : "All Sections";
+        return `
+          <div class="sub-item-card">
+            <div>
+              <div class="sub-item-head">
+                <strong class="sub-item-code">${escapeHtml(s.course_code)}</strong>
+                <span class="section-badge">${escapeHtml(secText)}</span>
+                ${s.capacity ? `<span class="sub-item-seats mono-num">(${s.available}/${s.capacity} seats)</span>` : ""}
+              </div>
+              <div class="sub-item-title">${escapeHtml(s.title || "")}</div>
+              <div class="sub-item-flags">
+                ${s.notify_seat_open ? "Seat Openings" : ""} ${s.notify_new_section ? "&bull; New Sections" : ""}
+              </div>
             </div>
-            <div style="font-size: 0.8rem; color: #94a3b8;">${s.title || ""}</div>
-            <div style="font-size: 0.7rem; color: #64748b; margin-top: 0.25rem;">
-              ${s.notify_seat_open ? "🟢 Seat Openings" : ""} ${s.notify_new_section ? "• 🆕 New Sections" : ""}
-            </div>
+            <button
+              type="button"
+              class="btn btn-danger-iron btn-sm"
+              data-action="cancel-sub"
+              data-sub-id="${escapeHtml(s.id)}"
+            >
+              Unsubscribe
+            </button>
           </div>
-          <button class="btn btn-secondary" style="color: #f87171; border-color: rgba(248, 113, 113, 0.3); font-size: 0.75rem; padding: 0.3rem 0.6rem;" onclick="cancelSubscription(${s.id})">
-            Unsubscribe
-          </button>
-        </div>
-      `;
-    }).join("");
+        `;
+      })
+      .join("");
   } catch (err) {
-    listEl.innerHTML = `<div style="color: #f87171; font-size: 0.85rem; padding: 1rem; text-align: center;">Failed to fetch subscriptions.</div>`;
+    listEl.innerHTML = `<div class="subs-error">Failed to fetch subscriptions.</div>`;
   }
 }
 
 async function cancelSubscription(subId) {
   const email = (document.getElementById("manage-subs-email-input").value || "").trim();
   try {
-    const res = await fetch(`/api/subscriptions/${subId}?email=${encodeURIComponent(email)}`, { method: "DELETE" });
+    const res = await fetch(`/api/subscriptions/${encodeURIComponent(subId)}?email=${encodeURIComponent(email)}`, {
+      method: "DELETE",
+    });
     const data = await res.json();
     if (res.ok) {
       showToast("Unsubscribed from course alerts.", "info");
@@ -1514,10 +1998,9 @@ async function sendDirectTestEmail() {
     return;
   }
 
-  showToast(`📧 Sending test seat alert to ${email}...`, "info");
+  showToast(`Sending test alert to ${email}...`, "info");
   if (statusEl) {
-    statusEl.style.display = "block";
-    statusEl.style.color = "#94a3b8";
+    statusEl.className = "test-email-status is-info";
     statusEl.textContent = "Sending test alert email...";
   }
 
@@ -1529,25 +2012,33 @@ async function sendDirectTestEmail() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, course_code: "MCOM 101", section: "A" }),
-      signal: controller.signal
+      signal: controller.signal,
     });
     clearTimeout(timer);
     const data = await res.json();
     updateEmailProviderBadge();
+
     if (statusEl) {
-      statusEl.style.display = "block";
-      statusEl.style.color = data.configured ? "#34d399" : "#fbbf24";
+      statusEl.className = `test-email-status ${
+        data.configured ? (data.success ? "is-success" : "is-error") : "is-warn"
+      }`;
       statusEl.textContent = data.message;
     }
-    showToast(data.configured ? "✅ Test email sent! Check your inbox." : "ℹ️ Email simulated (SMTP not yet set in environment).", data.configured ? "success" : "info");
+
+    if (data.configured && data.success) {
+      showToast("Test email sent! Check your inbox.", "success");
+    } else if (!data.configured) {
+      showToast("Email simulated (no provider configured).", "info");
+    } else {
+      showToast("Email dispatch returned an error.", "warning");
+    }
   } catch (e) {
     clearTimeout(timer);
-    const isTimeout = (e.name === "AbortError");
+    const isTimeout = e.name === "AbortError";
     if (statusEl) {
-      statusEl.style.display = "block";
-      statusEl.style.color = "#f87171";
-      statusEl.textContent = isTimeout 
-        ? "⚠️ Request timed out. Outbound SMTP is blocked on Render Free Tier. Please use Resend API!" 
+      statusEl.className = "test-email-status is-error";
+      statusEl.textContent = isTimeout
+        ? "Request timed out. Outbound SMTP is blocked on Render Free Tier. Use Resend API."
         : "Failed to send test email. Server error.";
     }
     showToast(isTimeout ? "Test email request timed out" : "Failed to send test email", "warning");
@@ -1555,173 +2046,263 @@ async function sendDirectTestEmail() {
 }
 
 // ==========================================
-// Cancelled / Removed Sections Functionality
+// Initialization & Event Wiring
 // ==========================================
 
-function renderRemovedCourseCard(c) {
-  const removedDate = c.removed_at ? new Date(c.removed_at).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "Recently";
-  return `
-    <div class="course-card glass is-removed" id="card-${c.uniqueness}" style="border-color: rgba(244, 63, 94, 0.35); background: rgba(26, 16, 24, 0.85);">
-      <div>
-        <div class="course-header">
-          <div class="course-code-wrap">
-            <span class="course-code-badge" style="background: rgba(244, 63, 94, 0.2); color: #fca5a5; text-decoration: line-through;">${c.course_code}</span>
-            <span class="section-badge" style="background: rgba(244, 63, 94, 0.25); color: #fda4af;">Sec ${c.section}</span>
-            <span style="background: #e11d48; color: #fff; font-size: 0.65rem; font-weight: 800; padding: 2px 6px; border-radius: 4px; letter-spacing: 0.05em;">CANCELLED</span>
-            <span class="dept-badge">${c.dept || ''}</span>
-          </div>
-        </div>
+document.addEventListener("DOMContentLoaded", async () => {
+  loadPrefs();
+  syncControlsWithState();
+  updateSoundBtnUI();
+  updateNotificationBtnUI();
 
-        <h3 class="course-title" style="margin-top: 0.5rem; color: #e2e8f0;">${c.title}</h3>
-      </div>
+  // Header & Menu Controls
+  const syncNowBtn = document.getElementById("sync-now-btn");
+  if (syncNowBtn) syncNowBtn.addEventListener("click", refreshFromEmpower);
 
-      <div style="background: rgba(244, 63, 94, 0.12); border: 1px solid rgba(244, 63, 94, 0.25); border-radius: 8px; padding: 0.6rem 0.8rem; margin: 0.85rem 0; font-size: 0.775rem; color: #fda4af; display: flex; align-items: center; justify-content: space-between;">
-        <span>⛔ Dropped from Empower</span>
-        <span style="font-size: 0.7rem; color: #fca5a5;">${removedDate}</span>
-      </div>
+  const alertsOpenBtn = document.getElementById("alerts-open-btn");
+  if (alertsOpenBtn) alertsOpenBtn.addEventListener("click", openAlertsModal);
 
-      <!-- Details -->
-      <div class="course-meta">
-        <div class="meta-row">
-          <span style="color: var(--text-dim);">👤 Former Instructor:</span>
-          <strong style="color: #e5e7eb;">${c.instructor || "TBA"}</strong>
-        </div>
-        <div class="meta-row">
-          <span style="color: var(--text-dim);">📍 Room:</span>
-          <span>${c.classroom || "TBA"}</span>
-        </div>
-        <div class="meta-row">
-          <span style="color: var(--text-dim);">📅 Previous Schedule:</span>
-          <span style="font-size: 0.75rem; color: #cbd5e1;">${c.schedule_raw || "Schedule TBA"}</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderRemovedCourseTable(courses) {
-  return `
-    <div style="background: rgba(244, 63, 94, 0.1); border: 1px solid rgba(244, 63, 94, 0.3); border-radius: 12px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
-      <div style="display: flex; align-items: center; gap: 0.6rem;">
-        <span style="font-size: 1.5rem;">🗑️</span>
-        <div>
-          <strong style="color: #fda4af; font-size: 0.95rem;">Cancelled / Removed Sections List (${courses.length})</strong>
-          <div style="color: #cbd5e1; font-size: 0.8rem;">These sections were previously listed on Empower SIS for Spring 2027 but have been cancelled or withdrawn by departments.</div>
-        </div>
-      </div>
-      <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-        <button class="btn btn-secondary" onclick="exportRemovedToCSV()" title="Download CSV exclusively for removed sections" style="border-color: rgba(244, 63, 94, 0.4); color: #fda4af; font-size: 0.8rem; display: inline-flex; align-items: center; gap: 0.35rem;">
-          📥 <span>Download Removed CSV</span>
-        </button>
-        <button class="btn btn-secondary" style="font-size: 0.8rem;" onclick="resetFilters()">← Back to Active Courses</button>
-      </div>
-    </div>
-    <div class="table-wrap glass">
-      <table class="courses-table">
-        <thead>
-          <tr>
-            <th>Status</th>
-            <th>Code</th>
-            <th>Sec</th>
-            <th>Title</th>
-            <th>Former Instructor</th>
-            <th>Previous Schedule</th>
-            <th>Room</th>
-            <th>Removed At</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${courses.map((c) => {
-            const removedDate = c.removed_at ? new Date(c.removed_at).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "Recently";
-            return `
-              <tr style="opacity: 0.85;">
-                <td><span style="background: #e11d48; color: #fff; font-size: 0.65rem; font-weight: 800; padding: 2px 6px; border-radius: 4px;">CANCELLED</span></td>
-                <td><strong style="text-decoration: line-through; color: #fca5a5;">${c.course_code}</strong></td>
-                <td><span class="section-badge" style="background: rgba(244, 63, 94, 0.2); color: #fda4af;">Sec ${c.section}</span></td>
-                <td>${c.title}</td>
-                <td>${c.instructor || "TBA"}</td>
-                <td><span style="font-size: 0.75rem; color: #a5b4fc;">${c.schedule_raw || "TBA"}</span></td>
-                <td>${c.classroom || "TBA"}</td>
-                <td><span style="font-size: 0.75rem; color: #fca5a5;">${removedDate}</span></td>
-              </tr>
-            `;
-          }).join("")}
-        </tbody>
-      </table>
-    </div>
-  `;
-}
-
-function openRemovedSectionsModal() {
-  const modal = document.getElementById("removed-modal");
-  renderRemovedModalList();
-  modal.style.display = "flex";
-}
-
-function closeRemovedSectionsModal() {
-  document.getElementById("removed-modal").style.display = "none";
-}
-
-function filterRemovedModalList() {
-  const q = (document.getElementById("removed-modal-search").value || "").toLowerCase().trim();
-  renderRemovedModalList(q);
-}
-
-function renderRemovedModalList(searchQuery = "") {
-  const listEl = document.getElementById("removed-modal-list");
-  if (!listEl) return;
-
-  let items = state.removedSections;
-  if (searchQuery) {
-    items = items.filter(c => 
-      c.course_code.toLowerCase().includes(searchQuery) ||
-      c.title.toLowerCase().includes(searchQuery) ||
-      (c.instructor && c.instructor.toLowerCase().includes(searchQuery))
-    );
+  const commandMenuBtn = document.getElementById("command-menu-btn");
+  if (commandMenuBtn) {
+    commandMenuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleCommandMenu();
+    });
   }
 
-  if (items.length === 0) {
-    listEl.innerHTML = `
-      <div style="background: rgba(15, 23, 42, 0.5); padding: 2rem; border-radius: 10px; text-align: center; color: #94a3b8; font-size: 0.9rem;">
-        No cancelled or removed sections found.
-      </div>
-    `;
-    return;
+  const menuMyAlertsBtn = document.getElementById("menu-my-alerts-btn");
+  if (menuMyAlertsBtn) {
+    menuMyAlertsBtn.addEventListener("click", () => openManageSubscriptionsModal(false));
   }
 
-  listEl.innerHTML = items.map(c => {
-    const d = c.removed_at ? new Date(c.removed_at).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "Recently";
-    return `
-      <div style="background: rgba(30, 20, 28, 0.75); border: 1px solid rgba(244, 63, 94, 0.25); border-radius: 10px; padding: 0.85rem 1rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;">
-        <div>
-          <div style="display: flex; align-items: center; gap: 0.45rem; margin-bottom: 0.25rem;">
-            <strong style="color: #fca5a5; font-size: 1rem; text-decoration: line-through;">${c.course_code}</strong>
-            <span class="section-badge" style="background: rgba(244, 63, 94, 0.2); color: #fda4af;">Sec ${c.section}</span>
-            <span style="background: #e11d48; color: #fff; font-size: 0.65rem; font-weight: 800; padding: 1px 5px; border-radius: 4px;">CANCELLED</span>
-            <span style="font-size: 0.7rem; color: #94a3b8;">${c.credit ? c.credit + ' cr' : ''}</span>
-          </div>
-          <div style="font-size: 0.85rem; color: #e2e8f0; font-weight: 500;">${c.title}</div>
-          <div style="font-size: 0.75rem; color: #94a3b8; margin-top: 0.25rem; display: flex; gap: 0.8rem; flex-wrap: wrap;">
-            <span>👤 ${c.instructor || 'TBA'}</span>
-            <span>📍 ${c.classroom || 'TBA'}</span>
-            <span>📅 ${c.schedule_raw || 'Schedule TBA'}</span>
-          </div>
-        </div>
-        <div style="text-align: right; flex-shrink: 0;">
-          <div style="font-size: 0.7rem; color: #fda4af; font-weight: 600;">Dropped from Empower</div>
-          <div style="font-size: 0.7rem; color: #64748b;">${d}</div>
-        </div>
-      </div>
-    `;
-  }).join("");
-}
+  const soundToggleBtn = document.getElementById("sound-toggle-btn");
+  if (soundToggleBtn) {
+    soundToggleBtn.addEventListener("click", () => {
+      toggleSound();
+      closeCommandMenu();
+    });
+  }
 
-function switchToRemovedFilter() {
-  document.querySelectorAll(".chip[data-status]").forEach(c => c.classList.remove("active"));
-  const chip = document.querySelector(".chip[data-status='removed']");
-  if (chip) chip.classList.add("active");
-  state.selectedStatus = "removed";
-  renderCourses();
-}
+  const notifyToggleBtn = document.getElementById("notify-toggle-btn");
+  if (notifyToggleBtn) {
+    notifyToggleBtn.addEventListener("click", () => {
+      requestDesktopNotification();
+      closeCommandMenu();
+    });
+  }
 
+  const testSeatBtn = document.getElementById("test-seat-btn");
+  if (testSeatBtn) {
+    testSeatBtn.addEventListener("click", () => {
+      closeCommandMenu();
+      triggerTestAlert("seat_opened");
+    });
+  }
 
+  const testSectionBtn = document.getElementById("test-section-btn");
+  if (testSectionBtn) {
+    testSectionBtn.addEventListener("click", () => {
+      closeCommandMenu();
+      triggerTestAlert("new_section");
+    });
+  }
+
+  const testDropBtn = document.getElementById("test-drop-btn");
+  if (testDropBtn) {
+    testDropBtn.addEventListener("click", () => {
+      closeCommandMenu();
+      triggerTestSeatDrop(1);
+    });
+  }
+
+  const testEmailMenuBtn = document.getElementById("test-email-menu-btn");
+  if (testEmailMenuBtn) {
+    testEmailMenuBtn.addEventListener("click", () => openManageSubscriptionsModal(true));
+  }
+
+  const removedCsvMenuBtn = document.getElementById("removed-csv-menu-btn");
+  if (removedCsvMenuBtn) {
+    removedCsvMenuBtn.addEventListener("click", () => {
+      closeCommandMenu();
+      exportRemovedToCSV();
+    });
+  }
+
+  // Radar View All button
+  const radarViewNewBtn = document.getElementById("radar-view-new-btn");
+  if (radarViewNewBtn) {
+    radarViewNewBtn.addEventListener("click", () => filterToStatus("new"));
+  }
+
+  // Search Input
+  const searchInput = document.getElementById("search-input");
+  let searchTimeout;
+  if (searchInput) {
+    searchInput.addEventListener("input", (e) => {
+      clearTimeout(searchTimeout);
+      searchTimeout = setTimeout(() => {
+        state.searchQuery = e.target.value;
+        state.currentPage = 1;
+        savePrefs();
+        renderCourses();
+      }, 140);
+    });
+  }
+
+  // Sort Select
+  const sortSelect = document.getElementById("sort-select");
+  if (sortSelect) {
+    sortSelect.addEventListener("change", (e) => {
+      state.sortBy = e.target.value;
+      state.currentPage = 1;
+      savePrefs();
+      renderCourses();
+    });
+  }
+
+  // View Toggle & Catalog CSV
+  const viewTableBtn = document.getElementById("view-table-btn");
+  const viewGridBtn = document.getElementById("view-grid-btn");
+  if (viewTableBtn && viewGridBtn) {
+    viewTableBtn.addEventListener("click", () => {
+      state.viewMode = "table";
+      savePrefs();
+      syncControlsWithState();
+      renderCourses();
+    });
+    viewGridBtn.addEventListener("click", () => {
+      state.viewMode = "grid";
+      savePrefs();
+      syncControlsWithState();
+      renderCourses();
+    });
+  }
+
+  const exportCsvBtn = document.getElementById("export-csv-btn");
+  if (exportCsvBtn) exportCsvBtn.addEventListener("click", exportToCSV);
+
+  const clearFiltersBtn = document.getElementById("clear-filters-btn");
+  if (clearFiltersBtn) clearFiltersBtn.addEventListener("click", resetFilters);
+
+  // Filter Chips
+  document.querySelectorAll(".chip[data-status]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.selectedStatus = chip.dataset.status;
+      state.currentPage = 1;
+      savePrefs();
+      syncControlsWithState();
+      renderCourses();
+    });
+  });
+
+  document.querySelectorAll(".chip[data-level]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.selectedLevel = chip.dataset.level;
+      state.currentPage = 1;
+      savePrefs();
+      syncControlsWithState();
+      renderCourses();
+    });
+  });
+
+  document.querySelectorAll(".chip[data-day]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.selectedDay = chip.dataset.day;
+      state.currentPage = 1;
+      savePrefs();
+      syncControlsWithState();
+      renderCourses();
+    });
+  });
+
+  // Modal Forms & Internal Buttons
+  const subscribeForm = document.getElementById("subscribe-form");
+  if (subscribeForm) subscribeForm.addEventListener("submit", submitSubscription);
+
+  const alertsToSubsBtn = document.getElementById("alerts-to-subs-btn");
+  if (alertsToSubsBtn) {
+    alertsToSubsBtn.addEventListener("click", () => {
+      closeModal("alerts-modal");
+      openManageSubscriptionsModal(false);
+    });
+  }
+
+  const lookupSubsBtn = document.getElementById("lookup-subs-btn");
+  if (lookupSubsBtn) lookupSubsBtn.addEventListener("click", lookupSubscriptions);
+
+  const sendTestEmailBtn = document.getElementById("send-test-email-btn");
+  if (sendTestEmailBtn) sendTestEmailBtn.addEventListener("click", sendDirectTestEmail);
+
+  // Close Modals on Overlay Click
+  document.querySelectorAll(".modal-overlay").forEach((overlay) => {
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) {
+        closeModal(overlay.id);
+      }
+    });
+  });
+
+  // Close Menu on Outside Click
+  document.addEventListener("click", (e) => {
+    const wrap = document.querySelector(".command-menu-wrap");
+    if (wrap && !wrap.contains(e.target)) {
+      closeCommandMenu();
+    }
+
+    const actionEl = e.target.closest("[data-action]");
+    if (actionEl) {
+      const action = actionEl.dataset.action;
+      if (action === "toggle-watch") {
+        toggleWatchlist(actionEl.dataset.uniqueness);
+      } else if (action === "open-subscribe") {
+        openSubscribeModal(
+          actionEl.dataset.uniqueness,
+          actionEl.dataset.code,
+          actionEl.dataset.section,
+          actionEl.dataset.title
+        );
+      } else if (action === "copy-code") {
+        copyCourseCode(actionEl.dataset.copy);
+      } else if (action === "filter-course") {
+        filterToCourse(actionEl.dataset.code);
+      } else if (action === "filter-status") {
+        filterToStatus(actionEl.dataset.status);
+      } else if (action === "mark-filled") {
+        triggerTestSeatFill(actionEl.dataset.uniqueness);
+      } else if (action === "cancel-sub") {
+        cancelSubscription(actionEl.dataset.subId);
+      } else if (action === "dismiss-banner") {
+        dismissBanner();
+      } else if (action === "reset-filters") {
+        resetFilters();
+      } else if (action === "export-removed-csv") {
+        exportRemovedToCSV();
+      } else if (action === "page") {
+        const nextPage = parseInt(actionEl.dataset.page, 10);
+        if (Number.isFinite(nextPage) && nextPage >= 1 && nextPage !== state.currentPage) {
+          state.currentPage = nextPage;
+          renderCourses();
+          const container = document.getElementById("courses-container");
+          if (container) container.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    }
+
+    const closeTarget = e.target.closest("[data-close-modal]");
+    if (closeTarget) {
+      closeModal(closeTarget.dataset.closeModal);
+    }
+  });
+
+  // Escape Key Closes Modals & Command Dropdown
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeTopmostModal();
+    }
+  });
+
+  await Promise.all([loadConfig(), loadTerms()]);
+  await loadAllData();
+  startCountdownTimer();
+  setTimeout(setupEventStream, 300);
+});

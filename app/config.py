@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -22,6 +23,44 @@ SUPPORTED_TERMS = [
     {"id": "2027SP", "name": "Spring 2027 (Undergraduate)", "is_primary": True},
     {"id": "2026FA", "name": "Fall 2026 (Test Mode)", "is_primary": False},
 ]
+
+# Registration & Add/Drop Deadlines (PKT UTC+05:00) for Doomsday Clock
+_DEFAULT_DEADLINES = [
+    {
+        "id": "registration_close",
+        "label": "REGISTRATION ENDS IN",
+        "sublabel": "Closes 18 Dec • Add/Drop opens 11 Jan",
+        "target_iso": "2026-12-18T23:59:59+05:00",
+    },
+    {
+        "id": "add_drop_open",
+        "label": "ADD-DROP BEGINS IN",
+        "sublabel": "Opens 11 Jan • Closes 29 Jan",
+        "target_iso": "2027-01-11T09:00:00+05:00",
+    },
+    {
+        "id": "add_drop_close",
+        "label": "ADD-DROP ENDS IN",
+        "sublabel": "Final deadline 29 Jan",
+        "target_iso": "2027-01-29T23:59:59+05:00",
+    },
+]
+
+def _load_deadlines():
+    raw = os.environ.get("REGISTRATION_DEADLINES_JSON", "").strip()
+    if not raw:
+        return _DEFAULT_DEADLINES
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list) and all(
+            isinstance(d, dict) and "label" in d and "target_iso" in d for d in parsed
+        ):
+            return parsed
+    except Exception:
+        pass
+    return _DEFAULT_DEADLINES
+
+REGISTRATION_DEADLINES = _load_deadlines()
 
 # Polling configuration
 DEFAULT_POLL_INTERVAL_SECONDS = 30

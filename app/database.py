@@ -9,14 +9,17 @@ from app.config import DB_PATH, BASE_DIR
 logger = logging.getLogger("fccu.database")
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
     return conn
 
 def init_db():
     """Create database tables and indices if they do not exist."""
     with get_connection() as conn:
         cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode = WAL")
+        cursor.execute("PRAGMA synchronous = NORMAL")
         
         # Courses snapshot table
         cursor.execute("""
@@ -497,6 +500,7 @@ def save_courses_and_detect_changes(
 
             cursor.execute("DELETE FROM courses WHERE uniqueness = ?", (rem_uniq,))
 
+        cleanup_expired_new_sections(cursor)
         conn.commit()
 
     return seat_changes, new_alerts
@@ -528,8 +532,6 @@ def get_courses(
     """Query courses with optional filtering and watchlist status."""
     with get_connection() as conn:
         cursor = conn.cursor()
-        cleanup_expired_new_sections(cursor)
-        conn.commit()
 
         query = """
             SELECT c.*, 
@@ -571,7 +573,7 @@ def get_courses(
             elif st == "full":
                 query += " AND c.available <= 0"
             elif st == "new":
-                query += " AND c.is_new = 1"
+                query += " AND c.is_new = 1 AND (c.first_seen_at IS NULL OR datetime(c.first_seen_at) >= datetime('now', '-3 days'))"
 
         if search and search.strip():
             terms = search.strip().split()
@@ -613,8 +615,6 @@ def get_stats(term: str) -> Dict[str, Any]:
     """Compute aggregate stats for the term dashboard."""
     with get_connection() as conn:
         cursor = conn.cursor()
-        cleanup_expired_new_sections(cursor)
-        conn.commit()
 
         cursor.execute("""
             SELECT 
@@ -626,7 +626,7 @@ def get_stats(term: str) -> Dict[str, Any]:
                 COALESCE(SUM(CASE WHEN available <= 0 THEN 1 ELSE 0 END), 0) as full_sections,
                 COALESCE(SUM(CASE WHEN available > 0 AND available <= 3 THEN 1 ELSE 0 END), 0) as low_sections,
                 COALESCE(SUM(CASE WHEN available > 3 THEN 1 ELSE 0 END), 0) as open_sections,
-                COALESCE(SUM(CASE WHEN is_new = 1 THEN 1 ELSE 0 END), 0) as new_sections,
+                COALESCE(SUM(CASE WHEN is_new = 1 AND (first_seen_at IS NULL OR datetime(first_seen_at) >= datetime('now', '-3 days')) THEN 1 ELSE 0 END), 0) as new_sections,
                 MAX(last_updated_at) as last_updated
             FROM courses
             WHERE term = ?
