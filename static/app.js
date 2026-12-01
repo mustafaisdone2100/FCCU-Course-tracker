@@ -38,6 +38,7 @@ const state = {
   currentPage: 1,
   soundEnabled: localStorage.getItem("fccu_sound") !== "false",
   desktopNotifications: typeof Notification !== "undefined" && Notification.permission === "granted",
+  sendWelcomeEmail: true,
   autoSyncEnabled: true,
   syncCountdown: 30,
   countdownTimer: null,
@@ -277,6 +278,37 @@ function toggleSound() {
   showToast(state.soundEnabled ? "Audio chimes enabled" : "Audio chimes muted", "info");
 }
 
+function updateWelcomeEmailBtnUI() {
+  const btn = document.getElementById("welcome-email-toggle-btn");
+  if (!btn) return;
+  btn.innerHTML = state.sendWelcomeEmail
+    ? `<span aria-hidden="true">📩</span><span>Welcome Email: On</span>`
+    : `<span aria-hidden="true">📭</span><span>Welcome Email: Off</span>`;
+  btn.classList.toggle("is-active-setting", state.sendWelcomeEmail);
+}
+
+async function toggleWelcomeEmailSetting() {
+  const nextVal = !state.sendWelcomeEmail;
+  try {
+    const res = await fetch("/api/admin/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ send_welcome_email: nextVal }),
+    });
+    const data = await res.json();
+    state.sendWelcomeEmail = Boolean(data.send_welcome_email);
+    updateWelcomeEmailBtnUI();
+    showToast(
+      state.sendWelcomeEmail
+        ? "Confirmation email enabled for new subscriptions."
+        : "Confirmation email disabled for new subscriptions.",
+      "info"
+    );
+  } catch (e) {
+    showToast("Failed to update welcome email setting.", "warning");
+  }
+}
+
 // ==========================================
 // Live Status & Doomsday Clock
 // ==========================================
@@ -313,6 +345,10 @@ async function loadConfig() {
     }
     if (data.poll_interval_seconds) {
       state.pollIntervalSeconds = data.poll_interval_seconds;
+    }
+    if (typeof data.send_welcome_email === "boolean") {
+      state.sendWelcomeEmail = data.send_welcome_email;
+      updateWelcomeEmailBtnUI();
     }
   } catch (e) {
     console.error("Failed to load config:", e);
@@ -2054,6 +2090,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   syncControlsWithState();
   updateSoundBtnUI();
   updateNotificationBtnUI();
+  updateWelcomeEmailBtnUI();
 
   // Header & Menu Controls
   const syncNowBtn = document.getElementById("sync-now-btn");
@@ -2087,6 +2124,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (notifyToggleBtn) {
     notifyToggleBtn.addEventListener("click", () => {
       requestDesktopNotification();
+      closeCommandMenu();
+    });
+  }
+
+  const welcomeEmailToggleBtn = document.getElementById("welcome-email-toggle-btn");
+  if (welcomeEmailToggleBtn) {
+    welcomeEmailToggleBtn.addEventListener("click", () => {
+      toggleWelcomeEmailSetting();
       closeCommandMenu();
     });
   }

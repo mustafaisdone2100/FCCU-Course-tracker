@@ -1,11 +1,12 @@
 import asyncio
 import csv
+import html as html_lib
 import io
 import json
 import logging
 from typing import Optional, Dict, Any
 from fastapi import APIRouter, Query, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from app.config import (
     SUPPORTED_TERMS,
@@ -25,8 +26,16 @@ from app.database import (
     get_user_subscriptions,
     remove_email_subscription,
     get_removed_sections,
+    get_app_setting,
+    set_app_setting,
 )
-from app.email_service import is_email_configured, get_email_provider, send_welcome_email, dispatch_email_alert
+from app.email_service import (
+    is_email_configured,
+    get_email_provider,
+    send_welcome_email,
+    dispatch_email_alert,
+    verify_unsubscribe_token,
+)
 from app.tracker import tracker_manager
 
 
@@ -50,11 +59,31 @@ def list_terms():
 @router.get("/config")
 def get_client_config():
     """Return client configuration including registration deadlines and catalog URL."""
+    send_welcome = get_app_setting("send_welcome_email", "true").lower() == "true"
     return {
         "default_term": DEFAULT_TERM,
         "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
         "empower_catalog_url": EMPOWER_CATALOG_URL,
         "deadlines": REGISTRATION_DEADLINES,
+        "send_welcome_email": send_welcome,
+    }
+
+@router.get("/admin/settings")
+def get_admin_settings():
+    """Retrieve persistent admin settings."""
+    return {
+        "send_welcome_email": get_app_setting("send_welcome_email", "true").lower() == "true"
+    }
+
+@router.post("/admin/settings")
+def update_admin_settings(payload: Dict[str, Any]):
+    """Update persistent admin settings (e.g., welcome email toggle)."""
+    if "send_welcome_email" in payload:
+        enabled = bool(payload["send_welcome_email"])
+        set_app_setting("send_welcome_email", "true" if enabled else "false")
+    return {
+        "success": True,
+        "send_welcome_email": get_app_setting("send_welcome_email", "true").lower() == "true"
     }
 
 @router.get("/status")
@@ -294,10 +323,11 @@ async def send_direct_test_email(payload: Dict[str, str]):
         course_code=course_code,
         section=section,
         title=title,
-        message=f"🎉 [TEST ALERT] Seat Opened! {course_code} (Sec {section}) has 1 seat available now!",
+        message=f"[TEST ALERT] Seat Opened! {course_code} (Sec {section}) has 1 seat available now!",
         available=1,
         capacity=35,
         instructor="Dr. Test Professor",
+        room="S-214",
         schedule="M W F 11:00 - 11:50"
     )
 
@@ -346,8 +376,10 @@ async def create_subscription(payload: Dict[str, Any]):
         notify_new_section=notify_new_section,
     )
 
-    # Send an instant confirmation email in background
-    asyncio.create_task(send_welcome_email(email, course_code, section, title))
+    # Send an instant confirmation email in background if enabled in admin settings
+    welcome_enabled = get_app_setting("send_welcome_email", "true").lower() == "true"
+    if welcome_enabled:
+        asyncio.create_task(send_welcome_email(email, course_code, section, title, sub_id=sub["id"]))
 
     return {
         "success": True,
@@ -371,6 +403,52 @@ def unsubscribe(sub_id: int, email: Optional[str] = Query(None)):
     if not success:
         raise HTTPException(status_code=404, detail="Subscription not found or already cancelled.")
     return {"success": True, "message": "Successfully unsubscribed from alerts."}
+
+@router.get("/unsubscribe", response_class=HTMLResponse)
+def one_click_unsubscribe_get(token: str = Query(...)):
+    """One-click signed-token unsubscribe page (no login required)."""
+    verified = verify_unsubscribe_token(token)
+    if not verified:
+        return HTMLResponse(
+            content="""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Invalid Unsubscribe Link</title></head>
+<body style="margin:0;padding:40px 16px;background:#0b0f0d;color:#e6e2d3;font-family:Arial,sans-serif;text-align:center;">
+  <div style="max-width:460px;margin:0 auto;background:#151b18;border:1px solid #2a332e;padding:28px;border-radius:10px;">
+    <h2 style="margin-top:0;color:#ff7a8a;">Invalid or Expired Link</h2>
+    <p style="color:#9aa5a0;font-size:14px;">We could not verify this unsubscribe link. You can manage your alerts directly on FCCU Seat Command.</p>
+    <a href="/" style="display:inline-block;margin-top:12px;padding:10px 18px;background:#1f8a4c;color:#fff;text-decoration:none;font-weight:bold;border-radius:6px;">Open FCCU Seat Command</a>
+  </div>
+</body></html>""",
+            status_code=400,
+        )
+
+    sub_id, email = verified
+    remove_email_subscription(sub_id, email)
+    e_email = html_lib.escape(email)
+    return HTMLResponse(
+        content=f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unsubscribed | FCCU Seat Command</title></head>
+<body style="margin:0;padding:40px 16px;background:#0b0f0d;color:#e6e2d3;font-family:Arial,sans-serif;text-align:center;">
+  <div style="max-width:460px;margin:0 auto;background:#151b18;border:1px solid #1f8a4c;padding:28px;border-radius:10px;">
+    <h2 style="margin-top:0;color:#39ff88;">Unsubscribed</h2>
+    <p style="color:#d8ddd9;font-size:15px;"><strong>{e_email}</strong> has been unsubscribed from this course alert.</p>
+    <p style="color:#9aa5a0;font-size:13px;">You will no longer receive emails for this subscription.</p>
+    <a href="/" style="display:inline-block;margin-top:14px;padding:10px 18px;background:#1f8a4c;color:#fff;text-decoration:none;font-weight:bold;border-radius:6px;">Return to FCCU Seat Command</a>
+  </div>
+</body></html>"""
+    )
+
+@router.post("/unsubscribe")
+def one_click_unsubscribe_post(token: str = Query(...)):
+    """RFC 8058 List-Unsubscribe-Post one-click endpoint for Gmail/Yahoo."""
+    verified = verify_unsubscribe_token(token)
+    if not verified:
+        raise HTTPException(status_code=400, detail="Invalid unsubscribe token.")
+    sub_id, email = verified
+    remove_email_subscription(sub_id, email)
+    return {"success": True, "message": "Unsubscribed"}
 
 @router.get("/stream")
 

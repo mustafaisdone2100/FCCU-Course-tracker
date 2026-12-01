@@ -136,6 +136,17 @@ def init_db():
             )
         """)
 
+        # Application settings table (key-value)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+        cursor.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('send_welcome_email', 'true')"
+        )
+
         # Indices for speedy queries
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_term ON courses(term)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_courses_dept ON courses(dept)")
@@ -346,6 +357,9 @@ def save_courses_and_detect_changes(
                     "old_available": 0,
                     "new_available": new_avail,
                     "capacity": new_cap,
+                    "instructor": c.get("instructor", "TBA"),
+                    "room": c.get("classroom", "TBA"),
+                    "schedule": c.get("schedule_raw", "Schedule TBA"),
                     "created_at": now_iso,
                     "is_watched": is_watched
                 }
@@ -381,6 +395,9 @@ def save_courses_and_detect_changes(
                             "old_available": old_avail,
                             "new_available": new_avail,
                             "capacity": new_cap,
+                            "instructor": c.get("instructor", "TBA"),
+                            "room": c.get("classroom", "TBA"),
+                            "schedule": c.get("schedule_raw", "Schedule TBA"),
                             "created_at": now_iso,
                             "is_watched": uniq in watchlist_set
                         }
@@ -803,6 +820,9 @@ def simulate_seat_opened(uniqueness: Optional[str] = None, term: str = "2027SP",
             "old_available": old_avail,
             "new_available": new_avail,
             "capacity": cap,
+            "instructor": c.get("instructor", "TBA"),
+            "room": c.get("classroom", "TBA"),
+            "schedule": c.get("schedule_raw", "Schedule TBA"),
             "created_at": now_iso
         }
 
@@ -933,6 +953,9 @@ def simulate_new_section(term: str = "2027SP") -> Optional[Dict[str, Any]]:
             "old_available": 0,
             "new_available": avail,
             "capacity": cap,
+            "instructor": b.get("instructor", "Faculty Member"),
+            "room": b.get("classroom", "TBA"),
+            "schedule": b.get("schedule_raw", "M W F 14:00 - 14:50"),
             "created_at": now_iso
         }
 
@@ -1090,5 +1113,26 @@ def get_removed_sections(
 
         cursor.execute(query, params)
         return [dict(r) for r in cursor.fetchall()]
+
+def get_app_setting(key: str, default: str = "") -> str:
+    """Read a persistent setting from app_settings."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM app_settings WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        return row["value"] if row else default
+
+def set_app_setting(key: str, value: str):
+    """Persist a setting in app_settings."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO app_settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, str(value)),
+        )
+        conn.commit()
 
 

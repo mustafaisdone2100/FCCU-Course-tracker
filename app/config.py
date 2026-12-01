@@ -122,6 +122,20 @@ if not BREVO_API_KEY and SMTP_PASSWORD.startswith("xkeysib-"):
     BREVO_API_KEY = SMTP_PASSWORD
     SMTP_PASSWORD = ""
 
+PUBLIC_BASE_URL = (
+    os.environ.get("PUBLIC_BASE_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or "https://fccu-course-tracker.onrender.com"
+).strip().rstrip("/")
+
+UNSUBSCRIBE_SECRET = (
+    os.environ.get("UNSUBSCRIBE_SECRET")
+    or RESEND_API_KEY
+    or BREVO_API_KEY
+    or SMTP_PASSWORD
+    or "fccu-seat-command-unsub-secret-2027"
+).strip()
+
 
 
 

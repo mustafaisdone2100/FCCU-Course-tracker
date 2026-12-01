@@ -210,6 +210,11 @@ async def dispatch_email_alerts_for_event(alert: Dict[str, Any]):
                 message=alert.get("message", ""),
                 available=alert.get("new_available", 0),
                 capacity=alert.get("capacity", 0),
+                instructor=alert.get("instructor", "TBA"),
+                room=alert.get("room", "TBA"),
+                schedule=alert.get("schedule", "Schedule TBA"),
+                detected_at=alert.get("created_at"),
+                sub_id=sub["id"],
             )
             if success:
                 notified_ids.append(sub["id"])
