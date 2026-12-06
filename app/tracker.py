@@ -230,8 +230,9 @@ async def dispatch_email_alerts_for_event(alert: Dict[str, Any]):
             email_subs.sort(key=lambda s: 0 if s.get("uniqueness") == uniqueness else 1)
             sub = email_subs[0]
 
-            # Cooldown: seats often open, fill and reopen within minutes. Only email
-            # the same address about the same section once per ALERT_COOLDOWN_MINUTES.
+            # Optional cooldown (off by default): with ALERT_COOLDOWN_MINUTES > 0, email the same
+            # address about the same section at most once per that many minutes. With 0, every
+            # re-opening of a full section sends a fresh email.
             recently = await asyncio.to_thread(
                 was_recently_emailed, to_email, uniqueness, alert_type, ALERT_COOLDOWN_MINUTES
             )

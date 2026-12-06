@@ -118,7 +118,7 @@ b:\Course Tracker\
 | `ADMIN_EMAIL` | Your own address. Every `ADMIN_DIGEST_MINUTES` (default `15`) you get ONE summary email listing seats freed, new sections, removed sections, instructor changes and sections that just became full; nothing is sent when nothing changed. Seats being taken are left out. Use **⚙️ → Send Test Summary** to get one for the last hour right away. |
 | `ADMIN_PASSWORD` | Password for **⚙️ → All Alerts & Emails** (every student alert and every email sent), the email log, the welcome-email switch and Send Test Summary. These show student addresses, so they stay locked until this is set. |
 | `ADMIN_DIGEST_MINUTES` | Interval for the summary email (minimum 5). |
-| `ALERT_COOLDOWN_MINUTES` | A student gets at most one email per section per alert type in this window (default `30`), so a seat that opens, fills and reopens doesn't spam them. |
+| `ALERT_COOLDOWN_MINUTES` | Default `0` (off): every time a full section opens again, its students get another email, so someone who missed the first seat hears about the next one. Set e.g. `10` to send at most one email per section per student in that many minutes (saves daily email quota). Alerts never switch off after sending; only Remove/Unsubscribe stops them. |
 
 Notes:
 - Simulated alerts (Test Seat Alert / Test Drop / Test New Section) never email students. Use **Send Test Email** to check delivery.
