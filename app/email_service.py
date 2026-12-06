@@ -260,6 +260,7 @@ def build_alert_html(
                 <tr>
                   <td style="padding: 12px 14px; font-size: 14px; line-height: 20px; color: #6b4100; font-weight: 700;">
                     Seats go fast. This seat may already be taken when you open this.
+                    <span style="display: block; margin-top: 4px; font-weight: 400;">Missed it? Your alert stays on, so you'll get another email the next time a seat opens up again.</span>
                   </td>
                 </tr>
               </table>

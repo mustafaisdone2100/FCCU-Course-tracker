@@ -37,9 +37,10 @@ def _clean_database_url(raw: str) -> str:
 DATABASE_URL = _clean_database_url(os.environ.get("DATABASE_URL") or "")
 SNAPSHOT_INTERVAL_SECONDS = max(30, int(os.environ.get("SNAPSHOT_INTERVAL_SECONDS", "120") or 120))
 
-# Email alert throttle: a subscriber gets at most one email per section per alert type
-# within this many minutes (stops repeat emails when a seat opens, fills and reopens).
-ALERT_COOLDOWN_MINUTES = max(0, int(os.environ.get("ALERT_COOLDOWN_MINUTES", "30") or 30))
+# Email alert throttle. Default 0 = OFF: every time a full section opens again the student gets
+# another email, so a student who missed the first seat hears about the next one. Set e.g. 10 on
+# Render to cap repeat emails per section per student (helps stay under the email provider's daily limit).
+ALERT_COOLDOWN_MINUTES = max(0, int(os.environ.get("ALERT_COOLDOWN_MINUTES", "0") or 0))
 
 # Password for admin-only pages (the list of all students' alerts and the email log).
 # These views show student email addresses, so they stay locked until this is set on Render.
