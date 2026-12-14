@@ -35,7 +35,11 @@ def _clean_database_url(raw: str) -> str:
 
 
 DATABASE_URL = _clean_database_url(os.environ.get("DATABASE_URL") or "")
-SNAPSHOT_INTERVAL_SECONDS = max(30, int(os.environ.get("SNAPSHOT_INTERVAL_SECONDS", "120") or 120))
+# Routine backups (seat data, history, email log) run once an hour so the Neon database can sleep
+# between them: Neon counts compute hours whenever it is awake and only sleeps after 5 idle minutes,
+# so frequent uploads would keep it awake 24/7 and use up the free plan's monthly hours.
+# Alert and settings changes are still backed up immediately.
+SNAPSHOT_INTERVAL_SECONDS = max(300, int(os.environ.get("SNAPSHOT_INTERVAL_SECONDS", "3600") or 3600))
 
 # Email alert throttle. Default 0 = OFF: every time a full section opens again the student gets
 # another email, so a student who missed the first seat hears about the next one. Set e.g. 10 on
