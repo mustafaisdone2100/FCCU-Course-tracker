@@ -475,7 +475,7 @@ async def _tick() -> None:
     last = _parse_iso(await asyncio.to_thread(get_app_setting, LAST_SENT_KEY, ""))
     if last is None:
         # First run: start counting from now rather than emailing the whole history.
-        await asyncio.to_thread(set_app_setting, LAST_SENT_KEY, now.isoformat())
+        await asyncio.to_thread(set_app_setting, LAST_SENT_KEY, now.isoformat(), False)
         return
     if now - last < timedelta(minutes=ADMIN_DIGEST_MINUTES):
         return
@@ -483,7 +483,7 @@ async def _tick() -> None:
     ok, detail, counts = await send_digest(since, now)
     if ok:
         _next_attempt_at = None
-        await asyncio.to_thread(set_app_setting, LAST_SENT_KEY, now.isoformat())
+        await asyncio.to_thread(set_app_setting, LAST_SENT_KEY, now.isoformat(), False)
         if detail != "No changes":
             logger.info(f"Sent change summary to {masked_admin_email()}: {counts}")
     else:

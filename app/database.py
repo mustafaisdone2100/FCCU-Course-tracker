@@ -1270,8 +1270,8 @@ def get_app_setting(key: str, default: str = "") -> str:
         row = cursor.fetchone()
         return row["value"] if row else default
 
-def set_app_setting(key: str, value: str):
-    """Persist a setting in app_settings."""
+def set_app_setting(key: str, value: str, backup_now: bool = True):
+    """Persist a setting in app_settings. backup_now=False leaves it for the next hourly backup."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -1282,7 +1282,8 @@ def set_app_setting(key: str, value: str):
             (key, str(value)),
         )
         conn.commit()
-    persistence.request_save()
+    if backup_now:
+        persistence.request_save()
 
 
 def log_email_send(
