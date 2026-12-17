@@ -24,7 +24,15 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from app.config import DATABASE_URL, DB_PATH, SNAPSHOT_INTERVAL_SECONDS
+from datetime import date, datetime, timedelta, timezone
+
+from app.config import (
+    BACKUP_WINDOW_END,
+    BACKUP_WINDOW_START,
+    DATABASE_URL,
+    DB_PATH,
+    SNAPSHOT_INTERVAL_SECONDS,
+)
 
 logger = logging.getLogger("fccu.persistence")
 
@@ -90,6 +98,30 @@ def _classify(error: Exception) -> str:
 
 def is_enabled() -> bool:
     return bool(DATABASE_URL)
+
+
+_PKT = timezone(timedelta(hours=5))
+
+
+def _parse_day(value: str) -> Optional[date]:
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        logger.error(f"Ignoring invalid backup window date {value!r}; use YYYY-MM-DD.")
+        return None
+
+
+def window_active(now: Optional[datetime] = None) -> bool:
+    """True when backups to Postgres are allowed today (Pakistan time). No window set = always."""
+    start, end = _parse_day(BACKUP_WINDOW_START), _parse_day(BACKUP_WINDOW_END)
+    if not start and not end:
+        return True
+    today = (now or datetime.now(timezone.utc)).astimezone(_PKT).date()
+    if start and today < start:
+        return False
+    if end and today > end:
+        return False
+    return True
 
 
 def _connect():
@@ -191,7 +223,7 @@ def save_now() -> bool:
     """Upload a snapshot if the database changed since the last upload. Returns True on upload."""
     global _last_uploaded_hash, _last_error, _last_saved_at, _snapshot_bytes, _problem
 
-    if not is_enabled() or not _upload_allowed:
+    if not is_enabled() or not _upload_allowed or not window_active():
         return False
 
     with _lock:
@@ -273,6 +305,8 @@ def _worker_loop() -> None:
         if _stop.is_set():
             break
         _wake.clear()
+        if not window_active():
+            continue  # outside the backup window: don't contact Postgres at all
         if not _upload_allowed:
             _try_late_connect()
         save_now()
@@ -310,5 +344,11 @@ def status() -> dict:
         # Full error text stays in the server logs (it can include the database host).
         "healthy": _last_error is None and (_upload_allowed or not is_enabled()),
         "problem": _problem,
+        "backup_window": {
+            "start": BACKUP_WINDOW_START or None,
+            "end": BACKUP_WINDOW_END or None,
+            "active_now": window_active(),
+        },
+        "paused_until_window": is_enabled() and not window_active(),
         "interval_seconds": SNAPSHOT_INTERVAL_SECONDS,
     }
