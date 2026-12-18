@@ -41,6 +41,13 @@ DATABASE_URL = _clean_database_url(os.environ.get("DATABASE_URL") or "")
 # Alert and settings changes are still backed up immediately.
 SNAPSHOT_INTERVAL_SECONDS = max(300, int(os.environ.get("SNAPSHOT_INTERVAL_SECONDS", "3600") or 3600))
 
+# Optional backup window (dates in Pakistan time, inclusive), e.g. BACKUP_WINDOW_START=2027-01-11 and
+# BACKUP_WINDOW_END=2027-01-29. Outside the window the site never uploads to Postgres, so Neon's free
+# compute hours are only spent when it matters (e.g. during add/drop). The saved backup is still
+# loaded if the site restarts. Leave both unset to back up all the time.
+BACKUP_WINDOW_START = (os.environ.get("BACKUP_WINDOW_START") or "").strip()
+BACKUP_WINDOW_END = (os.environ.get("BACKUP_WINDOW_END") or "").strip()
+
 # Email alert throttle. Default 0 = OFF: every time a full section opens again the student gets
 # another email, so a student who missed the first seat hears about the next one. Set e.g. 10 on
 # Render to cap repeat emails per section per student (helps stay under the email provider's daily limit).
